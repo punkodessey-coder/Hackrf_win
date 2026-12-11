@@ -248,12 +248,12 @@ class Main(QMainWindow):
         self.plot.setLabel("bottom", "Частота", units="МГц")
         self.plot.setLabel("left", "Уровень относительно шума", units="дБ")
         self.curve = self.plot.plot(
-            [], [], pen=pg.mkPen("#78e6d0", width=1.5),
-            antialias=False, connect="finite"
+            [], [], pen=pg.mkPen("#9af3df", width=1.8),
+            antialias=True, connect="finite"
         )
         self.zero_curve = self.plot.plot([], [], pen=None)
         self.fill = pg.FillBetweenItem(
-            self.curve, self.zero_curve, brush=pg.mkBrush(64, 190, 170, 75)
+            self.curve, self.zero_curve, brush=pg.mkBrush(72, 205, 184, 42)
         )
         self.plot.addItem(self.fill)
         self.plot.setDownsampling(auto=True, mode="peak")
@@ -427,10 +427,22 @@ class Main(QMainWindow):
         # Normalize the measured noise floor to 0 dB; signals rise above it.
         floor = float(np.percentile(averaged, 20))
         relative = np.maximum(averaged - floor, 0.0)
-        self.x, self.y = unique.tolist(), relative.tolist()
-        self.curve.setData(unique, relative, skipFiniteCheck=True)
+
+        # Light Gaussian smoothing removes bin-to-bin jitter while retaining
+        # narrow peaks. Edge padding avoids artificial dips at plot boundaries.
+        if len(relative) >= 5:
+            kernel_x = np.arange(-3, 4, dtype=np.float64)
+            kernel = np.exp(-0.5 * (kernel_x / 1.15) ** 2)
+            kernel /= kernel.sum()
+            padded = np.pad(relative, (3, 3), mode="edge")
+            display = np.convolve(padded, kernel, mode="valid")
+        else:
+            display = relative
+
+        self.x, self.y = unique.tolist(), display.tolist()
+        self.curve.setData(unique, display, skipFiniteCheck=True)
         self.zero_curve.setData(unique, np.zeros_like(unique), skipFiniteCheck=True)
-        ymax = max(10.0, min(100.0, float(np.percentile(relative, 99.5)) * 1.15 + 2))
+        ymax = max(10.0, min(100.0, float(np.percentile(display, 99.5)) * 1.15 + 2))
         # Keep adapting the vertical scale until the user takes manual control.
         if not self.viewbox.user_y_zoomed:
             self.viewbox.setYRange(0, ymax, padding=0)
