@@ -259,7 +259,7 @@ class Main(QMainWindow):
         self.plot.setDownsampling(auto=True, mode="peak")
         self.plot.setClipToView(True)
         self.plot.getAxis("bottom").enableAutoSIPrefix(False)
-        self.plot.setMouseEnabled(x=True, y=True)
+        self.plot.setMouseEnabled(x=True, y=False)
         self.plot.setLimits(xMin=0, xMax=6000, minXRange=0.01, maxXRange=6000)
         self.plot.setYRange(0, 40, padding=0)
         self.plot.scene().sigMouseMoved.connect(self.spectrum_hover)
@@ -339,6 +339,7 @@ class Main(QMainWindow):
         self.zero_curve.setData([], [])
         self.plot.setXRange(self.lo.value(), self.hi.value(), padding=0)
         self.plot.setYRange(0, 40, padding=0)
+        self.viewbox.user_y_zoomed = False
         self.test_mode = self.source.currentData() == "test"
         self.scan.setText("Остановить спектр")
         if self.test_mode:
