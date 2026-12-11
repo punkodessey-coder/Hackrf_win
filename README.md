@@ -4,15 +4,15 @@ Windows 11 desktop application for HackRF One with Mayhem firmware in standard U
 
 ## Features
 - USB connection is detected directly from the Windows PnP device named **HackRF One** (or USB VID/PID). No hackrf_info dependency.
-- Automatic search for HackRF host tools in PATH, HACKRF_TOOLS_DIR, application tools folder, and common installation folders.
+- Bundled official HackRF sweep/transfer executables and their runtime DLLs; no separate HackRF Tools installation or PATH configuration.
 - Spectrum is started only when requested. Set the start/end frequency in MHz and bin width in Hz before pressing **Получить спектр**; press again to stop.
 - Select a recording band directly on the spectrum by holding **Shift** and dragging with the left mouse button.
 - Record the selected band to interleaved signed 8-bit IQ BIN/PCM or stereo I/Q WAV.
 - Separate transmitter window with frequency, sample rate, TX gain and explicit safety confirmation.
 - Windows x64 installer built by GitHub Actions manually or on a v* tag (not on every commit).
 
-## HackRF Tools and USB driver
-The Windows installer builds and bundles the official Great Scott Gadgets HackRF host components (`hackrf_sweep.exe`, `hackrf_transfer.exe`, `libhackrf`, and required runtime DLLs) into the application. You do not need to install HackRF Tools separately or add them to PATH. The only machine-level prerequisite is a compatible USB driver for HackRF.
+## Bundled runtime and USB driver
+The Windows installer builds and bundles the official Great Scott Gadgets HackRF host components (`hackrf_sweep.exe`, `hackrf_transfer.exe`, `libhackrf`, and required runtime DLLs) into the application. The app searches this private bundled folder first and launches the tools internally. You do not need to install HackRF Tools separately or add anything to PATH. The only machine-level prerequisite is a compatible USB driver for HackRF.
 
 If HackRF One is visible in Windows USB devices, the app reports it as connected. The application does not call `hackrf_info.exe`. The bundled sweep and transfer programs are launched privately from the application's own `tools` folder. The HackRF must use a compatible WinUSB driver and enumerate as a standard HackRF USB device. Mayhem firmware does not change the standard HackRF host protocol when in normal USB mode.
 
