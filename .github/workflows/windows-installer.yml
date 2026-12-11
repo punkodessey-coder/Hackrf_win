@@ -14,7 +14,10 @@ jobs:
         with:
           python-version: "3.11"
           architecture: x64
-      - run: choco install innosetup --yes --no-progress
+      - uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+      - run: choco install innosetup cmake ninja --yes --no-progress
       - shell: pwsh
         run: .\build_windows.ps1
       - uses: actions/upload-artifact@v4
