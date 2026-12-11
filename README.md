@@ -5,8 +5,10 @@ Windows 11 desktop application for HackRF One with Mayhem firmware in standard U
 ## Features
 - USB connection is detected directly from the Windows PnP device named **HackRF One** (or USB VID/PID). No hackrf_info dependency.
 - Bundled official HackRF sweep/transfer executables and their runtime DLLs; no separate HackRF Tools installation or PATH configuration.
-- Spectrum is started only when requested. Set the start/end frequency in MHz and bin width in Hz before pressing **Получить спектр**; press again to stop.
-- Select a recording band directly on the spectrum by holding **Shift** and dragging with the left mouse button.
+- Spectrum is started only when requested and clipped to the selected start/end frequency range. Frequency axis is in MHz; mouse-wheel zooms the spectrum horizontally with adaptive tick spacing.
+- Power is shown in relative dB with the estimated noise floor normalized to 0 dB. The trace is filled, with adaptive vertical scaling; **Ctrl + left-drag** changes the amplitude scale.
+- Select a recording band live by holding **Shift** and dragging with the left mouse button; starting a new Shift-drag clears the previous selection. The accumulation window is configurable.
+- A built-in test source simulates a live spectrum with pulsed signals near 1900, 2400 and 5800 MHz and a continuous carrier near 3500 MHz. It does not use or transmit RF hardware.
 - Record the selected band to interleaved signed 8-bit IQ BIN/PCM or stereo I/Q WAV.
 - Separate transmitter window with frequency, sample rate, TX gain and explicit safety confirmation.
 - Windows x64 installer built by GitHub Actions manually or on a v* tag (not on every commit).
