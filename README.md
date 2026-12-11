@@ -12,12 +12,12 @@ Windows 11 desktop application for HackRF One with Mayhem firmware in standard U
 - Windows x64 installer built by GitHub Actions manually or on a v* tag (not on every commit).
 
 ## HackRF Tools and USB driver
-Install the official Great Scott Gadgets HackRF host tools for spectrum and IQ streaming (the package must contain `hackrf_sweep.exe` and `hackrf_transfer.exe`). The application searches PATH, `HACKRF_TOOLS_DIR`, its own `tools` subfolder, and common Program Files locations.
+The Windows installer builds and bundles the official Great Scott Gadgets HackRF host components (`hackrf_sweep.exe`, `hackrf_transfer.exe`, `libhackrf`, and required runtime DLLs) into the application. You do not need to install HackRF Tools separately or add them to PATH. The only machine-level prerequisite is a compatible USB driver for HackRF.
 
-If HackRF One is visible in Windows USB devices, the app reports it as connected even if command-line tools are missing. The application does not call hackrf_info.exe. Set the Windows environment variable `HACKRF_TOOLS_DIR` to the directory containing the three EXE files, then restart the application. The HackRF must use a compatible WinUSB driver and enumerate as a standard HackRF USB device. Mayhem firmware does not change the standard HackRF host protocol when in normal USB mode.
+If HackRF One is visible in Windows USB devices, the app reports it as connected. The application does not call `hackrf_info.exe`. The bundled sweep and transfer programs are launched privately from the application's own `tools` folder. The HackRF must use a compatible WinUSB driver and enumerate as a standard HackRF USB device. Mayhem firmware does not change the standard HackRF host protocol when in normal USB mode.
 
 ## Build
-Install Python 3.11 x64 and Inno Setup 6, then run:
+Install Python 3.11 x64, Visual Studio C++ Build Tools, CMake, Git, and Inno Setup 6, then run:
 ```powershell
 powershell -ExecutionPolicy Bypass -File .\build_windows.ps1
 ```
