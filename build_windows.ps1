@@ -29,7 +29,7 @@ if ($LASTEXITCODE -ne 0) { throw "HackRF CMake configuration failed." }
 cmake --build "$hackrfSource\host\build" --config Release --parallel
 if ($LASTEXITCODE -ne 0) { throw "Official HackRF host tools build failed." }
 
-$toolsDir = Join-Path $PWD "dist\HackRF-Spectrum-Studio\tools"
+$toolsDir = Join-Path $PWD ".build\runtime-tools"
 New-Item -ItemType Directory -Force -Path $toolsDir | Out-Null
 foreach ($toolName in @("hackrf_sweep.exe", "hackrf_transfer.exe")) {
     $found = Get-ChildItem "$hackrfSource\host\build" -Filter $toolName -Recurse -File | Select-Object -First 1
