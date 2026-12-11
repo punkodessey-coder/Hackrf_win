@@ -32,6 +32,7 @@ class BandViewBox(pg.ViewBox):
         self._start_x = None
         self._ctrl_drag = False
         self._last_y = None
+        self.user_y_zoomed = False
 
     def mouseDragEvent(self, ev, axis=None):
         mods = ev.modifiers()
@@ -59,6 +60,7 @@ class BandViewBox(pg.ViewBox):
                 self._last_y = ev.scenePos().y()
                 factor = float(np.clip(np.exp(dy * 0.008), 0.65, 1.5))
                 self.scaleBy(y=factor, x=1.0, center=self.mapSceneToView(ev.scenePos()))
+                self.user_y_zoomed = True
                 if ev.isFinish():
                     self._ctrl_drag = False
                 ev.accept()
@@ -423,9 +425,8 @@ class Main(QMainWindow):
         self.curve.setData(unique, relative, skipFiniteCheck=True)
         self.zero_curve.setData(unique, np.zeros_like(unique), skipFiniteCheck=True)
         ymax = max(10.0, min(100.0, float(np.percentile(relative, 99.5)) * 1.15 + 2))
-        current_y = self.viewbox.viewRange()[1]
-        # Auto-scale until the user manually changes the vertical zoom with Ctrl-drag.
-        if current_y[0] <= 0.1 and current_y[1] >= 39.9:
+        # Keep adapting the vertical scale until the user takes manual control.
+        if not self.viewbox.user_y_zoomed:
             self.viewbox.setYRange(0, ymax, padding=0)
         # Keep the user-selected horizontal viewport; clamp data to the chosen band.
         xr = self.viewbox.viewRange()[0]
