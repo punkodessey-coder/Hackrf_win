@@ -314,7 +314,10 @@ class Main(QMainWindow):
         threading.Thread(target=run, daemon=True).start()
 
     def set_device(self, ok, detail):
-        if ok:
+        if self.test_mode:
+            self.status.setText("● Тестовый источник активен")
+            self.status.setStyleSheet("color:#55b9ee")
+        elif ok:
             self.status.setText("● HackRF One подключён по USB")
             self.status.setStyleSheet("color:#2a7")
         else:
@@ -420,7 +423,10 @@ class Main(QMainWindow):
         self.curve.setData(unique, relative, skipFiniteCheck=True)
         self.zero_curve.setData(unique, np.zeros_like(unique), skipFiniteCheck=True)
         ymax = max(10.0, min(100.0, float(np.percentile(relative, 99.5)) * 1.15 + 2))
-        self.viewbox.setYRange(0, ymax, padding=0)
+        current_y = self.viewbox.viewRange()[1]
+        # Auto-scale until the user manually changes the vertical zoom with Ctrl-drag.
+        if current_y[0] <= 0.1 and current_y[1] >= 39.9:
+            self.viewbox.setYRange(0, ymax, padding=0)
         # Keep the user-selected horizontal viewport; clamp data to the chosen band.
         xr = self.viewbox.viewRange()[0]
         if xr[0] < self.lo.value() or xr[1] > self.hi.value():
