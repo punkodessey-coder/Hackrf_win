@@ -17,7 +17,7 @@ from .formats import iq_to_wav, wav_to_iq
 
 
 class Bus(QObject):
-    line = Signal(str)
+    sweep_batch = Signal(object)
     device = Signal(bool, str)
     log = Signal(str)
 
@@ -159,7 +159,7 @@ class Main(QMainWindow):
         self.setWindowTitle("HackRF Spectrum Studio")
         self.resize(1280, 820)
         self.bus = Bus()
-        self.bus.line.connect(self.parse_line)
+        self.bus.sweep_batch.connect(self.parse_lines)
         self.bus.device.connect(self.set_device)
         self.bus.log.connect(self.write_log)
         self.sweep_proc = None
@@ -213,7 +213,12 @@ class Main(QMainWindow):
         self.plot.showGrid(x=True, y=True, alpha=0.3)
         self.plot.setLabel("bottom", "Frequency", units="MHz")
         self.plot.setLabel("left", "Power", units="dBFS")
-        self.curve = self.plot.plot([], [], pen=pg.mkPen("#4de0b5", width=1))
+        self.curve = self.plot.plot(
+            [], [], pen=pg.mkPen("#4de0b5", width=1),
+            antialias=False, connect="finite"
+        )
+        self.plot.setDownsampling(auto=True, mode="peak")
+        self.plot.setClipToView(True)
         self.region = pg.LinearRegionItem(
             [100, 110], brush=pg.mkBrush(70, 160, 255, 45),
             pen=pg.mkPen("#64aaff", width=1)
@@ -290,9 +295,20 @@ class Main(QMainWindow):
             proc = self.sweep_proc
             self.scan.setText("Остановить спектр")
             def read_output():
+                # Read continuously off the GUI thread, but avoid flooding Qt
+                # with one queued event for every CSV line.
+                batch = []
+                last_emit = time.monotonic()
                 try:
                     for line in proc.stdout:
-                        self.bus.line.emit(line.rstrip())
+                        batch.append(line.rstrip())
+                        now = time.monotonic()
+                        if len(batch) >= 32 or now - last_emit >= 0.12:
+                            self.bus.sweep_batch.emit(batch)
+                            batch = []
+                            last_emit = now
+                    if batch:
+                        self.bus.sweep_batch.emit(batch)
                     code = proc.wait()
                     self.bus.log.emit(f"Sweep process ended (code {code}).")
                 except Exception as exc:
@@ -307,28 +323,40 @@ class Main(QMainWindow):
             self.scan.setText("Получить спектр")
             QMessageBox.critical(self, "Спектр", str(e))
 
-    def parse_line(self, line):
-        try:
-            row = next(csv.reader([line]))
-            if len(row) < 7:
-                return
-            low, high, width = map(int, map(float, row[2:5]))
-            values = [float(z) for z in row[6:] if z.strip()]
-            if not values or width <= 0:
-                return
-            fx = (low + (np.arange(len(values)) + 0.5) * width) / 1e6
-            self.x.extend(fx.tolist())
-            self.y.extend(values)
-            if len(self.x) > 180000:
-                self.x = self.x[-120000:]
-                self.y = self.y[-120000:]
-            order = np.argsort(self.x)
-            self.curve.setData(
-                np.asarray(self.x)[order], np.asarray(self.y)[order]
-            )
-        except Exception:
-            # hackrf_sweep may emit startup/status lines that are not CSV data.
+    def parse_lines(self, lines):
+        """Parse a batch of hackrf_sweep CSV rows and repaint once per batch."""
+        batch_x = []
+        batch_y = []
+        for line in lines:
+            try:
+                row = next(csv.reader([line]))
+                if len(row) < 7:
+                    continue
+                low, high, width = map(int, map(float, row[2:5]))
+                values = [float(z) for z in row[6:] if z.strip()]
+                if not values or width <= 0 or high <= low:
+                    continue
+                fx = (low + (np.arange(len(values)) + 0.5) * width) / 1e6
+                batch_x.extend(fx.tolist())
+                batch_y.extend(values)
+            except (ValueError, TypeError, csv.Error):
+                # hackrf_sweep may emit startup/status lines that are not CSV data.
+                continue
+
+        if not batch_x:
             return
+
+        self.x.extend(batch_x)
+        self.y.extend(batch_y)
+        # Bound memory and plotting cost during long-running sweeps.
+        if len(self.x) > 120000:
+            self.x = self.x[-80000:]
+            self.y = self.y[-80000:]
+
+        x = np.asarray(self.x, dtype=np.float32)
+        y = np.asarray(self.y, dtype=np.float32)
+        order = np.argsort(x)
+        self.curve.setData(x[order], y[order], skipFiniteCheck=True)
 
     def set_band_selection(self, low, high):
         low, high = max(1.0, low), min(6000.0, high)
