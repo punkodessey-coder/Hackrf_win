@@ -1,146 +1,471 @@
-import sys, csv, time, threading, tempfile, os, wave
+import sys
+import csv
+import time
+import threading
+import tempfile
+import os
+import wave
 from pathlib import Path
+
 import numpy as np
 import pyqtgraph as pg
 from PySide6.QtCore import Qt, QTimer, Signal, QObject
 from PySide6.QtWidgets import *
+
 from . import hackrf
 from .formats import iq_to_wav, wav_to_iq
+
 
 class Bus(QObject):
     line = Signal(str)
     device = Signal(bool, str)
     log = Signal(str)
 
+
+class BandViewBox(pg.ViewBox):
+    """Shift + left-drag creates a frequency selection; normal drags keep plot navigation."""
+    def __init__(self, selection_callback):
+        super().__init__()
+        self.selection_callback = selection_callback
+        self._band_drag = False
+        self._start_x = None
+
+    def mouseDragEvent(self, ev, axis=None):
+        shift = bool(ev.modifiers() & Qt.KeyboardModifier.ShiftModifier)
+        if ev.button() == Qt.MouseButton.LeftButton and shift:
+            if ev.isStart():
+                self._band_drag = True
+                self._start_x = self.mapSceneToView(ev.buttonDownScenePos()).x()
+            if self._band_drag:
+                current_x = self.mapSceneToView(ev.scenePos()).x()
+                if ev.isFinish():
+                    self._band_drag = False
+                    lo, hi = sorted((self._start_x, current_x))
+                    if hi - lo > 0.001:
+                        self.selection_callback(lo, hi)
+                ev.accept()
+                return
+        super().mouseDragEvent(ev, axis=axis)
+
+
 class TxWindow(QMainWindow):
     def __init__(self, log):
-        super().__init__(); self.log = log; self.proc = None; self.tmp = None
-        self.setWindowTitle("HackRF Spectrum Studio — Signal Transmitter"); self.resize(520, 400)
-        w = QWidget(); f = QFormLayout(w); self.setCentralWidget(w)
-        self.file = QLineEdit(); b = QPushButton("Browse…"); b.clicked.connect(self.pick)
-        row = QHBoxLayout(); row.addWidget(self.file); row.addWidget(b); h=QWidget(); h.setLayout(row); f.addRow("IQ file",h)
-        self.freq=QDoubleSpinBox(); self.freq.setRange(1,6000); self.freq.setDecimals(6); self.freq.setValue(433.92); self.freq.setSuffix(" MHz")
-        self.rate=QComboBox()
-        for x in (2,4,8,10,12,16,20): self.rate.addItem(f"{x} MS/s",x*1000000)
-        self.gain=QSpinBox(); self.gain.setRange(0,47); self.gain.setValue(0)
-        self.confirm=QCheckBox("I am authorized to transmit and use a shielded test setup / dummy load.")
-        f.addRow("Center frequency",self.freq); f.addRow("Sample rate",self.rate); f.addRow("TX VGA gain",self.gain); f.addRow(self.confirm)
-        start=QPushButton("START TRANSMISSION"); start.clicked.connect(self.start); stop=QPushButton("STOP"); stop.clicked.connect(self.stop)
-        f.addRow(start); f.addRow(stop)
-        note=QLabel("HackRF is half-duplex. Do not transmit into public networks or use this application to cause interference."); note.setWordWrap(True); f.addRow(note)
+        super().__init__()
+        self.log = log
+        self.proc = None
+        self.tmp = None
+        self.setWindowTitle("HackRF Spectrum Studio — Signal Transmitter")
+        self.resize(520, 400)
+        w = QWidget()
+        f = QFormLayout(w)
+        self.setCentralWidget(w)
+        self.file = QLineEdit()
+        b = QPushButton("Browse…")
+        b.clicked.connect(self.pick)
+        row = QHBoxLayout()
+        row.addWidget(self.file)
+        row.addWidget(b)
+        h = QWidget()
+        h.setLayout(row)
+        f.addRow("IQ file", h)
+        self.freq = QDoubleSpinBox()
+        self.freq.setRange(1, 6000)
+        self.freq.setDecimals(6)
+        self.freq.setValue(433.92)
+        self.freq.setSuffix(" MHz")
+        self.rate = QComboBox()
+        for x in (2, 4, 8, 10, 12, 16, 20):
+            self.rate.addItem(f"{x} MS/s", x * 1000000)
+        self.gain = QSpinBox()
+        self.gain.setRange(0, 47)
+        self.gain.setValue(0)
+        self.confirm = QCheckBox(
+            "I am authorized to transmit and use a shielded test setup / dummy load."
+        )
+        f.addRow("Center frequency", self.freq)
+        f.addRow("Sample rate", self.rate)
+        f.addRow("TX VGA gain", self.gain)
+        f.addRow(self.confirm)
+        start = QPushButton("START TRANSMISSION")
+        start.clicked.connect(self.start)
+        stop = QPushButton("STOP")
+        stop.clicked.connect(self.stop)
+        f.addRow(start)
+        f.addRow(stop)
+        note = QLabel(
+            "HackRF is half-duplex. Do not transmit into public networks "
+            "or use this application to cause interference."
+        )
+        note.setWordWrap(True)
+        f.addRow(note)
+
     def pick(self):
-        p,_=QFileDialog.getOpenFileName(self,"Select IQ file","","IQ (*.bin *.pcm *.wav)")
-        if p:self.file.setText(p)
+        p, _ = QFileDialog.getOpenFileName(
+            self, "Select IQ file", "", "IQ (*.bin *.pcm *.wav)"
+        )
+        if p:
+            self.file.setText(p)
+
     def start(self):
-        if not self.confirm.isChecked(): QMessageBox.warning(self,"Confirmation","Confirm lawful use and a shielded test setup."); return
-        src=Path(self.file.text())
-        if not src.is_file(): QMessageBox.warning(self,"File","Select an existing IQ file."); return
-        if self.proc and self.proc.poll() is None: return
+        if not self.confirm.isChecked():
+            QMessageBox.warning(
+                self, "Confirmation",
+                "Confirm lawful use and a shielded test setup."
+            )
+            return
+        src = Path(self.file.text())
+        if not src.is_file():
+            QMessageBox.warning(self, "File", "Select an existing IQ file.")
+            return
+        if self.proc and self.proc.poll() is None:
+            return
         try:
-            if src.suffix.lower()==".wav":
-                fd,name=tempfile.mkstemp(suffix=".bin"); os.close(fd); rate=wav_to_iq(src,Path(name)); self.tmp=Path(name); src=self.tmp
-                if rate != self.rate.currentData(): raise ValueError(f"WAV sample rate is {rate}; select matching rate.")
-            if QMessageBox.question(self,"Final confirmation","Transmit only into a dummy load or shielded test enclosure. Start now?") != QMessageBox.Yes:return
-            self.proc=hackrf.transmit(int(self.freq.value()*1e6),self.rate.currentData(),src,self.gain.value())
+            if src.suffix.lower() == ".wav":
+                fd, name = tempfile.mkstemp(suffix=".bin")
+                os.close(fd)
+                rate = wav_to_iq(src, Path(name))
+                self.tmp = Path(name)
+                src = self.tmp
+                if rate != self.rate.currentData():
+                    raise ValueError(
+                        f"WAV sample rate is {rate}; select matching rate."
+                    )
+            if QMessageBox.question(
+                self, "Final confirmation",
+                "Transmit only into a dummy load or shielded test enclosure. Start now?"
+            ) != QMessageBox.StandardButton.Yes:
+                return
+            self.proc = hackrf.transmit(
+                int(self.freq.value() * 1e6), self.rate.currentData(),
+                src, self.gain.value()
+            )
             self.log("TX started.")
-        except Exception as e: QMessageBox.critical(self,"TX",str(e))
+        except Exception as e:
+            QMessageBox.critical(self, "TX", str(e))
+
     def stop(self):
-        if self.proc and self.proc.poll() is None:self.proc.terminate()
+        if self.proc and self.proc.poll() is None:
+            self.proc.terminate()
         self.log("TX stopped.")
-    def closeEvent(self,e): self.stop(); e.accept()
+
+    def closeEvent(self, e):
+        self.stop()
+        e.accept()
+
 
 class Main(QMainWindow):
     def __init__(self):
-        super().__init__(); self.setWindowTitle("HackRF Spectrum Studio"); self.resize(1250,800)
-        self.bus=Bus(); self.bus.line.connect(self.parse_line); self.bus.device.connect(self.set_device); self.bus.log.connect(self.write_log)
-        self.proc=None; self.x=[]; self.y=[]; self.tx=TxWindow(self.write_log)
-        c=QWidget(); self.setCentralWidget(c); v=QVBoxLayout(c)
-        top=QHBoxLayout(); self.status=QLabel("● USB: checking…"); top.addWidget(self.status); self.info=QLabel(); top.addWidget(self.info,1)
-        tx=QPushButton("Open transmitter window"); tx.clicked.connect(self.tx.show); top.addWidget(tx); v.addLayout(top)
-        controls=QHBoxLayout(); self.lo=QSpinBox(); self.lo.setRange(1,5999); self.lo.setValue(1); self.hi=QSpinBox(); self.hi.setRange(2,6000); self.hi.setValue(6000)
-        self.bin=QSpinBox(); self.bin.setRange(2445,50000000); self.bin.setValue(100000)
-        self.scan=QPushButton("Start sweep"); self.scan.clicked.connect(self.toggle_sweep)
-        for label,widget in (("From MHz",self.lo),("To MHz",self.hi),("Bin Hz",self.bin)): controls.addWidget(QLabel(label)); controls.addWidget(widget)
-        controls.addWidget(self.scan); v.addLayout(controls)
-        self.plot=pg.PlotWidget(); self.plot.setBackground("#101820"); self.plot.showGrid(x=True,y=True,alpha=.3)
-        self.plot.setLabel("bottom","Frequency","MHz"); self.plot.setLabel("left","Power","dBFS")
-        self.curve=self.plot.plot([],[],pen=pg.mkPen("#4de0b5",width=1))
-        self.region=pg.LinearRegionItem([100,110]); self.plot.addItem(self.region); self.plot.setContextMenuPolicy(Qt.CustomContextMenu); self.plot.customContextMenuRequested.connect(self.menu)
-        v.addWidget(self.plot,1); self.selection=QLabel("Drag the shaded region; right-click the plot to record the selected band."); v.addWidget(self.selection)
-        self.log=QPlainTextEdit(); self.log.setReadOnly(True); self.log.setMaximumHeight(100); v.addWidget(self.log)
-        self.timer=QTimer(self); self.timer.timeout.connect(self.check_device); self.timer.start(2000); self.check_device()
-    def write_log(self,s): self.log.appendPlainText(time.strftime("%H:%M:%S ")+s)
+        super().__init__()
+        self.setWindowTitle("HackRF Spectrum Studio")
+        self.resize(1280, 820)
+        self.bus = Bus()
+        self.bus.line.connect(self.parse_line)
+        self.bus.device.connect(self.set_device)
+        self.bus.log.connect(self.write_log)
+        self.sweep_proc = None
+        self.x = []
+        self.y = []
+        self.tx = TxWindow(self.write_log)
+
+        c = QWidget()
+        self.setCentralWidget(c)
+        v = QVBoxLayout(c)
+
+        top = QHBoxLayout()
+        self.status = QLabel("● USB: checking…")
+        top.addWidget(self.status)
+        self.info = QLabel("Поиск HackRF…")
+        self.info.setWordWrap(True)
+        top.addWidget(self.info, 1)
+        tx = QPushButton("Open transmitter window")
+        tx.clicked.connect(self.tx.show)
+        top.addWidget(tx)
+        v.addLayout(top)
+
+        spectrum_box = QGroupBox("Спектр — получить по запросу")
+        controls = QHBoxLayout(spectrum_box)
+        self.lo = QDoubleSpinBox()
+        self.lo.setRange(1, 5999)
+        self.lo.setDecimals(3)
+        self.lo.setValue(1)
+        self.hi = QDoubleSpinBox()
+        self.hi.setRange(2, 6000)
+        self.hi.setDecimals(3)
+        self.hi.setValue(6000)
+        self.bin = QSpinBox()
+        self.bin.setRange(2445, 50000000)
+        self.bin.setValue(100000)
+        self.scan = QPushButton("Получить спектр")
+        self.scan.clicked.connect(self.toggle_sweep)
+        for label, widget in (
+            ("Начало, MHz", self.lo),
+            ("Конец, MHz", self.hi),
+            ("Шаг, Hz", self.bin),
+        ):
+            controls.addWidget(QLabel(label))
+            controls.addWidget(widget)
+        controls.addWidget(self.scan)
+        v.addWidget(spectrum_box)
+
+        self.viewbox = BandViewBox(self.set_band_selection)
+        self.plot = pg.PlotWidget(viewBox=self.viewbox)
+        self.plot.setBackground("#101820")
+        self.plot.showGrid(x=True, y=True, alpha=0.3)
+        self.plot.setLabel("bottom", "Frequency", units="MHz")
+        self.plot.setLabel("left", "Power", units="dBFS")
+        self.curve = self.plot.plot([], [], pen=pg.mkPen("#4de0b5", width=1))
+        self.region = pg.LinearRegionItem(
+            [100, 110], brush=pg.mkBrush(70, 160, 255, 45),
+            pen=pg.mkPen("#64aaff", width=1)
+        )
+        self.region.setZValue(10)
+        self.region.hide()
+        self.plot.addItem(self.region)
+        self.plot.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.plot.customContextMenuRequested.connect(self.menu)
+        v.addWidget(self.plot, 1)
+
+        actions = QHBoxLayout()
+        self.selection = QLabel(
+            "Полоса не выбрана. Зажми Shift и выдели диапазон левой кнопкой мыши."
+        )
+        actions.addWidget(self.selection, 1)
+        self.record_button = QPushButton("Записать выбранную полосу…")
+        self.record_button.setEnabled(False)
+        self.record_button.clicked.connect(self.record_band)
+        actions.addWidget(self.record_button)
+        v.addLayout(actions)
+
+        self.log = QPlainTextEdit()
+        self.log.setReadOnly(True)
+        self.log.setMaximumHeight(110)
+        v.addWidget(self.log)
+
+        self.timer = QTimer(self)
+        self.timer.timeout.connect(self.check_device)
+        self.timer.start(5000)
+        self.check_device()
+
+    def write_log(self, s):
+        self.log.appendPlainText(time.strftime("%H:%M:%S ") + s)
+
     def check_device(self):
         def run():
-            try: ok,detail=hackrf.device_info()
-            except Exception as e: ok,detail=False,str(e)
-            self.bus.device.emit(ok,detail[:300])
-        threading.Thread(target=run,daemon=True).start()
-    def set_device(self,ok,detail):
-        self.status.setText("● HackRF connected" if ok else "● HackRF disconnected")
-        self.status.setStyleSheet("color:#2a7" if ok else "color:#d44"); self.info.setText(detail.replace("\n"," | ")[:240])
+            try:
+                ok, detail = hackrf.device_info()
+            except Exception as e:
+                ok, detail = False, str(e)
+            self.bus.device.emit(ok, detail[:900])
+        threading.Thread(target=run, daemon=True).start()
+
+    def set_device(self, ok, detail):
+        usb_only = "hackrf_info.exe не найден" in detail or "hackrf_info не найден" in detail
+        if ok and usb_only:
+            self.status.setText("● HackRF USB найден — нет HackRF Tools")
+            self.status.setStyleSheet("color:#d99b35")
+        elif ok:
+            self.status.setText("● HackRF подключён")
+            self.status.setStyleSheet("color:#2a7")
+        else:
+            self.status.setText("● HackRF не обнаружен / недоступен")
+            self.status.setStyleSheet("color:#d44")
+        self.info.setText(detail.replace("\n", " | ")[:900])
+
     def toggle_sweep(self):
-        if self.proc and self.proc.poll() is None: self.proc.terminate(); self.proc=None; self.scan.setText("Start sweep"); return
-        if self.hi.value()<=self.lo.value(): QMessageBox.warning(self,"Range","Upper frequency must exceed lower."); return
+        if self.sweep_proc and self.sweep_proc.poll() is None:
+            self.sweep_proc.terminate()
+            self.sweep_proc = None
+            self.scan.setText("Получить спектр")
+            self.write_log("Spectrum stopped.")
+            return
+        if self.hi.value() <= self.lo.value():
+            QMessageBox.warning(
+                self, "Диапазон", "Верхняя частота должна быть выше нижней."
+            )
+            return
         try:
-            self.x=[]; self.y=[]; self.proc=hackrf.sweep(self.lo.value(),self.hi.value(),self.bin.value()); self.scan.setText("Stop sweep")
-            def read():
-                for line in self.proc.stdout:
-                    self.bus.line.emit(line.rstrip())
-            threading.Thread(target=read,daemon=True).start()
-            self.write_log("Sweep started.")
-        except Exception as e: QMessageBox.critical(self,"Sweep",str(e))
-    def parse_line(self,line):
-        try:
-            r=next(csv.reader([line]))
-            if len(r)<7:return
-            # hackrf_sweep CSV: date,time,low,high,bin_width,num_samples,power...
-            low,high,width=map(int,map(float,r[2:5])); vals=[float(z) for z in r[6:] if z.strip()]
-            if not vals:return
-            fx=(low+(np.arange(len(vals))+.5)*width)/1e6
-            self.x.extend(fx.tolist()); self.y.extend(vals)
-            if len(self.x)>180000:self.x=self.x[-120000:]; self.y=self.y[-120000:]
-            self.curve.setData(self.x,self.y)
-            a,b=self.region.getRegion(); self.selection.setText(f"Selected {a:.4f}–{b:.4f} MHz")
-        except Exception: pass
-    def menu(self,pos):
-        m=QMenu(self); a=m.addAction("Record selected band…")
-        if m.exec(self.plot.mapToGlobal(pos))==a:self.record_band()
-    def record_band(self):
-        a,b=self.region.getRegion(); width=b-a
-        if width<=0:return
-        d=QDialog(self); d.setWindowTitle("Band recording settings"); f=QFormLayout(d)
-        center=QDoubleSpinBox(); center.setRange(1,6000); center.setDecimals(6); center.setValue((a+b)/2)
-        rate=QComboBox()
-        rates=(2,4,8,10,12,16,20)
-        for r in rates:rate.addItem(f"{r} MS/s",r*1000000)
-        rate.setCurrentIndex(next((i for i,r in enumerate(rates) if r>=width*1.1),6))
-        seconds=QDoubleSpinBox(); seconds.setRange(.1,3600); seconds.setValue(10)
-        fmt=QComboBox(); fmt.addItems(["BIN","PCM","WAV"])
-        lna=QSpinBox(); lna.setRange(0,40); lna.setValue(16); vga=QSpinBox(); vga.setRange(0,62); vga.setValue(16)
-        for label,w in (("Center MHz",center),("Sample rate",rate),("Duration seconds",seconds),("Format",fmt),("RX LNA",lna),("RX VGA",vga)):f.addRow(label,w)
-        buttons=QDialogButtonBox(QDialogButtonBox.Ok|QDialogButtonBox.Cancel); f.addRow(buttons); buttons.accepted.connect(d.accept); buttons.rejected.connect(d.reject)
-        if d.exec()!=QDialog.Accepted:return
-        fs=rate.currentData()
-        if width>fs/1e6*.9:QMessageBox.warning(self,"Bandwidth","Selected band exceeds usable instantaneous bandwidth.");return
-        ext=[".bin",".pcm",".wav"][fmt.currentIndex()]
-        path,_=QFileDialog.getSaveFileName(self,"Save IQ capture","capture"+ext,f"{ext[1:].upper()} (*{ext})")
-        if not path:return
-        target=Path(path); raw=target if ext!=".wav" else target.with_suffix(".iqtmp")
-        try:
-            p=hackrf.record(int(center.value()*1e6),fs,seconds.value(),raw,lna.value(),vga.value())
-            self.write_log(f"Recording {center.value():.6f} MHz at {fs/1e6:g} MS/s")
-            def finish():
-                p.wait()
+            self.x = []
+            self.y = []
+            self.curve.setData([], [])
+            self.plot.setXRange(self.lo.value(), self.hi.value(), padding=0)
+            self.sweep_proc = hackrf.sweep(
+                self.lo.value(), self.hi.value(), self.bin.value()
+            )
+            proc = self.sweep_proc
+            self.scan.setText("Остановить спектр")
+            def read_output():
                 try:
-                    if ext==".wav":iq_to_wav(raw,target,fs);raw.unlink(missing_ok=True)
-                    self.bus.log.emit("Recording finished: "+str(target))
-                except Exception as e:self.bus.log.emit("Recording conversion error: "+str(e))
-            threading.Thread(target=finish,daemon=True).start()
-        except Exception as e:QMessageBox.critical(self,"Record",str(e))
-    def closeEvent(self,e):
-        if self.proc and self.proc.poll() is None:self.proc.terminate()
-        self.tx.close();e.accept()
+                    for line in proc.stdout:
+                        self.bus.line.emit(line.rstrip())
+                    code = proc.wait()
+                    self.bus.log.emit(f"Sweep process ended (code {code}).")
+                except Exception as exc:
+                    self.bus.log.emit("Sweep read error: " + str(exc))
+            threading.Thread(target=read_output, daemon=True).start()
+            self.write_log(
+                f"Spectrum requested: {self.lo.value():.3f}–"
+                f"{self.hi.value():.3f} MHz, bin {self.bin.value()} Hz."
+            )
+        except Exception as e:
+            self.sweep_proc = None
+            self.scan.setText("Получить спектр")
+            QMessageBox.critical(self, "Спектр", str(e))
+
+    def parse_line(self, line):
+        try:
+            row = next(csv.reader([line]))
+            if len(row) < 7:
+                return
+            low, high, width = map(int, map(float, row[2:5]))
+            values = [float(z) for z in row[6:] if z.strip()]
+            if not values or width <= 0:
+                return
+            fx = (low + (np.arange(len(values)) + 0.5) * width) / 1e6
+            self.x.extend(fx.tolist())
+            self.y.extend(values)
+            if len(self.x) > 180000:
+                self.x = self.x[-120000:]
+                self.y = self.y[-120000:]
+            order = np.argsort(self.x)
+            self.curve.setData(
+                np.asarray(self.x)[order], np.asarray(self.y)[order]
+            )
+        except Exception:
+            # hackrf_sweep may emit startup/status lines that are not CSV data.
+            return
+
+    def set_band_selection(self, low, high):
+        low, high = max(1.0, low), min(6000.0, high)
+        if high <= low:
+            return
+        self.region.setRegion((low, high))
+        self.region.show()
+        self.record_button.setEnabled(True)
+        self.selection.setText(
+            f"Выбрана полоса: {low:.6f}–{high:.6f} MHz "
+            f"(ширина {high-low:.6f} MHz)."
+        )
+
+    def menu(self, pos):
+        menu = QMenu(self)
+        action = menu.addAction("Записать выбранную полосу…")
+        action.setEnabled(self.record_button.isEnabled())
+        if menu.exec(self.plot.mapToGlobal(pos)) == action:
+            self.record_band()
+
+    def record_band(self):
+        if not self.region.isVisible():
+            QMessageBox.information(
+                self, "Полоса не выбрана",
+                "Сначала выдели полосу на спектре, удерживая Shift и левую кнопку мыши."
+            )
+            return
+        low, high = self.region.getRegion()
+        width = high - low
+        if width <= 0:
+            return
+
+        dialog = QDialog(self)
+        dialog.setWindowTitle("Запись выбранной полосы")
+        form = QFormLayout(dialog)
+        center = QDoubleSpinBox()
+        center.setRange(1, 6000)
+        center.setDecimals(6)
+        center.setValue((low + high) / 2)
+        center.setSuffix(" MHz")
+        rate = QComboBox()
+        rates = (2, 4, 8, 10, 12, 16, 20)
+        for r in rates:
+            rate.addItem(f"{r} MS/s", r * 1000000)
+        suggested = next((i for i, r in enumerate(rates) if r >= width * 1.25), 6)
+        rate.setCurrentIndex(suggested)
+        seconds = QDoubleSpinBox()
+        seconds.setRange(0.1, 3600)
+        seconds.setValue(10)
+        fmt = QComboBox()
+        fmt.addItems(["BIN", "PCM", "WAV"])
+        lna = QSpinBox()
+        lna.setRange(0, 40)
+        lna.setValue(16)
+        vga = QSpinBox()
+        vga.setRange(0, 62)
+        vga.setValue(16)
+        form.addRow("Центр выбранной полосы", center)
+        form.addRow("Частота дискретизации", rate)
+        form.addRow("Длительность, секунд", seconds)
+        form.addRow("Формат", fmt)
+        form.addRow("RX LNA", lna)
+        form.addRow("RX VGA", vga)
+        hint = QLabel(
+            f"Выделено {low:.6f}–{high:.6f} MHz. "
+            "Для записи требуется, чтобы полоса помещалась в мгновенную полосу приёма."
+        )
+        hint.setWordWrap(True)
+        form.addRow(hint)
+        buttons = QDialogButtonBox(
+            QDialogButtonBox.StandardButton.Ok |
+            QDialogButtonBox.StandardButton.Cancel
+        )
+        form.addRow(buttons)
+        buttons.accepted.connect(dialog.accept)
+        buttons.rejected.connect(dialog.reject)
+        if dialog.exec() != QDialog.DialogCode.Accepted:
+            return
+
+        sample_rate = rate.currentData()
+        if width > sample_rate / 1e6 * 0.8:
+            QMessageBox.warning(
+                self, "Недостаточная полоса",
+                "Выбранный диапазон слишком широк для выбранной частоты дискретизации. "
+                "Уменьши ширину выделения или выбери более высокую частоту дискретизации."
+            )
+            return
+        ext = [".bin", ".pcm", ".wav"][fmt.currentIndex()]
+        path, _ = QFileDialog.getSaveFileName(
+            self, "Сохранить IQ-запись", "capture" + ext,
+            f"{ext[1:].upper()} (*{ext})"
+        )
+        if not path:
+            return
+        target = Path(path)
+        raw = target if ext != ".wav" else target.with_suffix(".iqtmp")
+        try:
+            proc = hackrf.record(
+                int(center.value() * 1e6), sample_rate, seconds.value(),
+                raw, lna.value(), vga.value()
+            )
+            self.write_log(
+                f"Recording {low:.6f}–{high:.6f} MHz; center "
+                f"{center.value():.6f} MHz at {sample_rate/1e6:g} MS/s."
+            )
+            def finish():
+                output = proc.communicate()[0] or ""
+                if proc.returncode:
+                    self.bus.log.emit(
+                        f"Recording failed (code {proc.returncode}): {output[-500:]}"
+                    )
+                    return
+                try:
+                    if ext == ".wav":
+                        iq_to_wav(raw, target, sample_rate)
+                        raw.unlink(missing_ok=True)
+                    self.bus.log.emit("Recording finished: " + str(target))
+                except Exception as exc:
+                    self.bus.log.emit("Recording conversion error: " + str(exc))
+            threading.Thread(target=finish, daemon=True).start()
+        except Exception as e:
+            QMessageBox.critical(self, "Запись", str(e))
+
+    def closeEvent(self, e):
+        if self.sweep_proc and self.sweep_proc.poll() is None:
+            self.sweep_proc.terminate()
+        self.tx.close()
+        e.accept()
+
 
 def main():
-    app=QApplication(sys.argv); pg.setConfigOptions(antialias=True); w=Main();w.show();return app.exec()
+    app = QApplication(sys.argv)
+    pg.setConfigOptions(antialias=True)
+    window = Main()
+    window.show()
+    return app.exec()
