@@ -3,7 +3,7 @@
 Windows 11 desktop application for HackRF One with Mayhem firmware in standard USB mode.
 
 ## Features
-- Independent USB PnP detection for HackRF (Windows VID 1D50, supported product IDs) and separate HackRF Tools readiness status.
+- USB connection is detected directly from the Windows PnP device named **HackRF One** (or USB VID/PID). No hackrf_info dependency.
 - Automatic search for HackRF host tools in PATH, HACKRF_TOOLS_DIR, application tools folder, and common installation folders.
 - Spectrum is started only when requested. Set the start/end frequency in MHz and bin width in Hz before pressing **Получить спектр**; press again to stop.
 - Select a recording band directly on the spectrum by holding **Shift** and dragging with the left mouse button.
@@ -12,9 +12,9 @@ Windows 11 desktop application for HackRF One with Mayhem firmware in standard U
 - Windows x64 installer built by GitHub Actions manually or on a v* tag (not on every commit).
 
 ## HackRF Tools and USB driver
-Install the official Great Scott Gadgets HackRF host tools (the package must contain `hackrf_info.exe`, `hackrf_sweep.exe`, and `hackrf_transfer.exe`). The application searches PATH, `HACKRF_TOOLS_DIR`, its own `tools` subfolder, and common Program Files locations.
+Install the official Great Scott Gadgets HackRF host tools for spectrum and IQ streaming (the package must contain `hackrf_sweep.exe` and `hackrf_transfer.exe`). The application searches PATH, `HACKRF_TOOLS_DIR`, its own `tools` subfolder, and common Program Files locations.
 
-If the USB device is detected but HackRF Tools are missing, the status now says so explicitly. Set the Windows environment variable `HACKRF_TOOLS_DIR` to the directory containing the three EXE files, then restart the application. The HackRF must use a compatible WinUSB driver and enumerate as a standard HackRF USB device. Mayhem firmware does not change the standard HackRF host protocol when in normal USB mode.
+If HackRF One is visible in Windows USB devices, the app reports it as connected even if command-line tools are missing. The application does not call hackrf_info.exe. Set the Windows environment variable `HACKRF_TOOLS_DIR` to the directory containing the three EXE files, then restart the application. The HackRF must use a compatible WinUSB driver and enumerate as a standard HackRF USB device. Mayhem firmware does not change the standard HackRF host protocol when in normal USB mode.
 
 ## Build
 Install Python 3.11 x64 and Inno Setup 6, then run:
