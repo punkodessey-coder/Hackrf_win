@@ -259,17 +259,13 @@ class Main(QMainWindow):
         threading.Thread(target=run, daemon=True).start()
 
     def set_device(self, ok, detail):
-        usb_only = "hackrf_info.exe не найден" in detail or "hackrf_info не найден" in detail
-        if ok and usb_only:
-            self.status.setText("● HackRF USB найден — нет HackRF Tools")
-            self.status.setStyleSheet("color:#d99b35")
-        elif ok:
-            self.status.setText("● HackRF подключён")
+        if ok:
+            self.status.setText("● HackRF One подключён по USB")
             self.status.setStyleSheet("color:#2a7")
         else:
-            self.status.setText("● HackRF не обнаружен / недоступен")
+            self.status.setText("● HackRF One не найден в USB")
             self.status.setStyleSheet("color:#d44")
-        self.info.setText(detail.replace("\n", " | ")[:900])
+        self.info.setText(detail.replace("\\n", " | ")[:900])
 
     def toggle_sweep(self):
         if self.sweep_proc and self.sweep_proc.poll() is None:
