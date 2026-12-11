@@ -303,7 +303,7 @@ class Main(QMainWindow):
                     for line in proc.stdout:
                         batch.append(line.rstrip())
                         now = time.monotonic()
-                        if len(batch) >= 32 or now - last_emit >= 0.12:
+                        if now - last_emit >= 0.15:
                             self.bus.sweep_batch.emit(batch)
                             batch = []
                             last_emit = now
