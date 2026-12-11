@@ -232,8 +232,8 @@ class Main(QMainWindow):
         self.scan = QPushButton("Получить спектр")
         self.scan.clicked.connect(self.toggle_sweep)
         for label, widget in (
-            ("Начало, MHz", self.lo),
-            ("Конец, MHz", self.hi),
+            ("Начало, МГц", self.lo),
+            ("Конец, МГц", self.hi),
             ("Шаг, Hz", self.bin),
         ):
             controls.addWidget(QLabel(label))
@@ -475,7 +475,7 @@ class Main(QMainWindow):
         self._add_spectrum(x, y)
 
     def spectrum_hover(self, scene_pos):
-        if not self.curve.xData is not None or len(self.x) < 2:
+        if self.curve.xData is None or len(self.x) < 2:
             return
         if not self.plot.sceneBoundingRect().contains(scene_pos):
             return
@@ -504,7 +504,7 @@ class Main(QMainWindow):
                 behavior = "заметно меняющийся во времени профиль"
         name = self.identify_signal(freq)
         QToolTip.showText(
-            self.plot.mapToGlobal(self.plot.plotItem.vb.mapViewToScene(point).toPoint()),
+            self.plot.mapToGlobal(self.plot.mapFromScene(scene_pos).toPoint()),
             f"{freq:.3f} МГц · +{level:.1f} дБ над шумом\\n{name}\\nПо накоплению: {behavior}"
         )
 
