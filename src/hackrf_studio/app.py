@@ -23,26 +23,44 @@ class Bus(QObject):
 
 
 class BandViewBox(pg.ViewBox):
-    """Shift + left-drag creates a frequency selection; normal drags keep plot navigation."""
-    def __init__(self, selection_callback):
+    """Shift-drag selects a band live; Ctrl-drag changes only the amplitude scale."""
+    def __init__(self, selection_callback, clear_callback):
         super().__init__()
         self.selection_callback = selection_callback
+        self.clear_callback = clear_callback
         self._band_drag = False
         self._start_x = None
+        self._ctrl_drag = False
+        self._last_y = None
 
     def mouseDragEvent(self, ev, axis=None):
-        shift = bool(ev.modifiers() & Qt.KeyboardModifier.ShiftModifier)
+        mods = ev.modifiers()
+        shift = bool(mods & Qt.KeyboardModifier.ShiftModifier)
+        ctrl = bool(mods & Qt.KeyboardModifier.ControlModifier)
         if ev.button() == Qt.MouseButton.LeftButton and shift:
             if ev.isStart():
                 self._band_drag = True
                 self._start_x = self.mapSceneToView(ev.buttonDownScenePos()).x()
+                self.clear_callback()
             if self._band_drag:
                 current_x = self.mapSceneToView(ev.scenePos()).x()
+                lo, hi = sorted((self._start_x, current_x))
+                self.selection_callback(lo, hi, ev.isFinish())
                 if ev.isFinish():
                     self._band_drag = False
-                    lo, hi = sorted((self._start_x, current_x))
-                    if hi - lo > 0.001:
-                        self.selection_callback(lo, hi)
+                ev.accept()
+                return
+        if ev.button() == Qt.MouseButton.LeftButton and ctrl:
+            if ev.isStart():
+                self._ctrl_drag = True
+                self._last_y = ev.scenePos().y()
+            if self._ctrl_drag:
+                dy = ev.scenePos().y() - self._last_y
+                self._last_y = ev.scenePos().y()
+                factor = float(np.clip(np.exp(dy * 0.008), 0.65, 1.5))
+                self.scaleBy(y=factor, x=1.0, center=self.mapSceneToView(ev.scenePos()))
+                if ev.isFinish():
+                    self._ctrl_drag = False
                 ev.accept()
                 return
         super().mouseDragEvent(ev, axis=axis)
@@ -165,6 +183,9 @@ class Main(QMainWindow):
         self.sweep_proc = None
         self.x = []
         self.y = []
+        self.accumulated = []
+        self.test_mode = False
+        self.test_phase = 0.0
         self.tx = TxWindow(self.write_log)
 
         c = QWidget()
@@ -182,8 +203,13 @@ class Main(QMainWindow):
         top.addWidget(tx)
         v.addLayout(top)
 
-        spectrum_box = QGroupBox("Спектр — получить по запросу")
+        spectrum_box = QGroupBox("Спектр — выбранный диапазон")
         controls = QHBoxLayout(spectrum_box)
+        self.source = QComboBox()
+        self.source.addItem("HackRF One", "hackrf")
+        self.source.addItem("Тестовое устройство", "test")
+        controls.addWidget(QLabel("Источник"))
+        controls.addWidget(self.source)
         self.lo = QDoubleSpinBox()
         self.lo.setRange(1, 5999)
         self.lo.setDecimals(3)
@@ -195,6 +221,12 @@ class Main(QMainWindow):
         self.bin = QSpinBox()
         self.bin.setRange(2445, 50000000)
         self.bin.setValue(100000)
+        self.accumulation = QComboBox()
+        for seconds in (0.25, 0.5, 1, 2, 5, 10):
+            self.accumulation.addItem(f"{seconds:g} с", seconds)
+        self.accumulation.setCurrentIndex(2)
+        controls.addWidget(QLabel("Накопление"))
+        controls.addWidget(self.accumulation)
         self.scan = QPushButton("Получить спектр")
         self.scan.clicked.connect(self.toggle_sweep)
         for label, widget in (
@@ -207,21 +239,33 @@ class Main(QMainWindow):
         controls.addWidget(self.scan)
         v.addWidget(spectrum_box)
 
-        self.viewbox = BandViewBox(self.set_band_selection)
+        self.viewbox = BandViewBox(self.update_band_selection, self.clear_band_selection)
         self.plot = pg.PlotWidget(viewBox=self.viewbox)
-        self.plot.setBackground("#101820")
+        self.plot.setBackground("#18232d")
         self.plot.showGrid(x=True, y=True, alpha=0.3)
-        self.plot.setLabel("bottom", "Frequency", units="MHz")
-        self.plot.setLabel("left", "Power", units="dBFS")
+        self.plot.setLabel("bottom", "Частота", units="МГц")
+        self.plot.setLabel("left", "Уровень относительно шума", units="дБ")
         self.curve = self.plot.plot(
-            [], [], pen=pg.mkPen("#4de0b5", width=1),
+            [], [], pen=pg.mkPen("#78e6d0", width=1.5),
             antialias=False, connect="finite"
         )
+        self.zero_curve = self.plot.plot([], [], pen=None)
+        self.fill = pg.FillBetweenItem(
+            self.curve, self.zero_curve, brush=pg.mkBrush(64, 190, 170, 75)
+        )
+        self.plot.addItem(self.fill)
         self.plot.setDownsampling(auto=True, mode="peak")
         self.plot.setClipToView(True)
+        self.plot.getAxis("bottom").enableAutoSIPrefix(False)
+        self.plot.setMouseEnabled(x=True, y=True)
+        self.plot.setLimits(xMin=0, xMax=6000, minXRange=0.01, maxXRange=6000)
+        self.plot.setYRange(0, 40, padding=0)
+        self.plot.scene().sigMouseMoved.connect(self.spectrum_hover)
+        self.tooltip_timer = QTimer(self)
+        self.tooltip_timer.setSingleShot(True)
         self.region = pg.LinearRegionItem(
-            [100, 110], brush=pg.mkBrush(70, 160, 255, 45),
-            pen=pg.mkPen("#64aaff", width=1)
+            [100, 110], brush=pg.mkBrush(70, 160, 255, 65),
+            pen=pg.mkPen("#8bc5ff", width=1)
         )
         self.region.setZValue(10)
         self.region.hide()
@@ -249,6 +293,12 @@ class Main(QMainWindow):
         self.timer = QTimer(self)
         self.timer.timeout.connect(self.check_device)
         self.timer.start(5000)
+        self.test_timer = QTimer(self)
+        self.test_timer.setInterval(150)
+        self.test_timer.timeout.connect(self.generate_test_spectrum)
+        self.accumulation_timer = QTimer(self)
+        self.accumulation_timer.setInterval(150)
+        self.accumulation_timer.timeout.connect(self.refresh_accumulated)
         self.check_device()
 
     def write_log(self, s):
@@ -273,60 +323,111 @@ class Main(QMainWindow):
         self.info.setText(detail.replace("\\n", " | ")[:900])
 
     def toggle_sweep(self):
-        if self.sweep_proc and self.sweep_proc.poll() is None:
-            self.sweep_proc.terminate()
-            self.sweep_proc = None
-            self.scan.setText("Получить спектр")
-            self.write_log("Spectrum stopped.")
+        if self.test_timer.isActive() or (self.sweep_proc and self.sweep_proc.poll() is None):
+            self.stop_spectrum()
             return
         if self.hi.value() <= self.lo.value():
-            QMessageBox.warning(
-                self, "Диапазон", "Верхняя частота должна быть выше нижней."
-            )
+            QMessageBox.warning(self, "Диапазон", "Верхняя частота должна быть выше нижней.")
             return
-        try:
-            self.x = []
-            self.y = []
-            self.curve.setData([], [])
-            self.plot.setXRange(self.lo.value(), self.hi.value(), padding=0)
-            self.sweep_proc = hackrf.sweep(
-                self.lo.value(), self.hi.value(), self.bin.value()
-            )
-            proc = self.sweep_proc
-            self.scan.setText("Остановить спектр")
-            def read_output():
-                # Read continuously off the GUI thread, but avoid flooding Qt
-                # with one queued event for every CSV line.
-                batch = []
-                last_emit = time.monotonic()
-                try:
-                    for line in proc.stdout:
-                        batch.append(line.rstrip())
-                        now = time.monotonic()
-                        if now - last_emit >= 0.15:
+        self.x, self.y, self.accumulated = [], [], []
+        self.curve.setData([], [])
+        self.zero_curve.setData([], [])
+        self.plot.setXRange(self.lo.value(), self.hi.value(), padding=0)
+        self.plot.setYRange(0, 40, padding=0)
+        self.test_mode = self.source.currentData() == "test"
+        self.scan.setText("Остановить спектр")
+        if self.test_mode:
+            self.status.setText("● Тестовый источник активен")
+            self.status.setStyleSheet("color:#55b9ee")
+            self.write_log("Test spectrum started.")
+            self.test_timer.start()
+        else:
+            try:
+                self.sweep_proc = hackrf.sweep(
+                    self.lo.value(), self.hi.value(), self.bin.value()
+                )
+                proc = self.sweep_proc
+                def read_output():
+                    batch, last_emit = [], time.monotonic()
+                    try:
+                        for line in proc.stdout:
+                            batch.append(line.rstrip())
+                            now = time.monotonic()
+                            if now - last_emit >= 0.15:
+                                self.bus.sweep_batch.emit(batch)
+                                batch, last_emit = [], now
+                        if batch:
                             self.bus.sweep_batch.emit(batch)
-                            batch = []
-                            last_emit = now
-                    if batch:
-                        self.bus.sweep_batch.emit(batch)
-                    code = proc.wait()
-                    self.bus.log.emit(f"Sweep process ended (code {code}).")
-                except Exception as exc:
-                    self.bus.log.emit("Sweep read error: " + str(exc))
-            threading.Thread(target=read_output, daemon=True).start()
-            self.write_log(
-                f"Spectrum requested: {self.lo.value():.3f}–"
-                f"{self.hi.value():.3f} MHz, bin {self.bin.value()} Hz."
-            )
-        except Exception as e:
-            self.sweep_proc = None
-            self.scan.setText("Получить спектр")
-            QMessageBox.critical(self, "Спектр", str(e))
+                        code = proc.wait()
+                        self.bus.log.emit(f"Sweep process ended (code {code}).")
+                    except Exception as exc:
+                        self.bus.log.emit("Sweep read error: " + str(exc))
+                    self.bus.log.emit("Spectrum reader finished.")
+                threading.Thread(target=read_output, daemon=True).start()
+                self.write_log(
+                    f"Spectrum requested: {self.lo.value():.3f}–{self.hi.value():.3f} MHz."
+                )
+            except Exception as e:
+                self.sweep_proc = None
+                self.scan.setText("Получить спектр")
+                QMessageBox.critical(self, "Спектр", str(e))
+                return
+        self.accumulation_timer.start()
+
+    def stop_spectrum(self):
+        self.test_timer.stop()
+        self.accumulation_timer.stop()
+        if self.sweep_proc and self.sweep_proc.poll() is None:
+            self.sweep_proc.terminate()
+        self.sweep_proc = None
+        self.scan.setText("Получить спектр")
+        self.write_log("Spectrum stopped.")
+
+    def _add_spectrum(self, x, y):
+        if len(x) == 0:
+            return
+        now = time.monotonic()
+        self.accumulated.append((now, np.asarray(x, dtype=np.float32),
+                                 np.asarray(y, dtype=np.float32)))
+        self.refresh_accumulated()
+
+    def refresh_accumulated(self):
+        if not self.accumulated:
+            return
+        window = float(self.accumulation.currentData())
+        cutoff = time.monotonic() - window
+        self.accumulated = [item for item in self.accumulated if item[0] >= cutoff]
+        if not self.accumulated:
+            return
+        xx = np.concatenate([item[1] for item in self.accumulated])
+        yy = np.concatenate([item[2] for item in self.accumulated])
+        inside = (xx >= self.lo.value()) & (xx <= self.hi.value())
+        xx, yy = xx[inside], yy[inside]
+        if not len(xx):
+            return
+        # Average repeated observations at the same frequency bins.
+        order = np.argsort(xx)
+        xx, yy = xx[order], yy[order]
+        rounded = np.round(xx, 6)
+        unique, inverse = np.unique(rounded, return_inverse=True)
+        sums = np.bincount(inverse, weights=yy)
+        counts = np.bincount(inverse)
+        averaged = sums / np.maximum(counts, 1)
+        # Normalize the measured noise floor to 0 dB; signals rise above it.
+        floor = float(np.percentile(averaged, 20))
+        relative = np.maximum(averaged - floor, 0.0)
+        self.x, self.y = unique.tolist(), relative.tolist()
+        self.curve.setData(unique, relative, skipFiniteCheck=True)
+        self.zero_curve.setData(unique, np.zeros_like(unique), skipFiniteCheck=True)
+        ymax = max(10.0, min(100.0, float(np.percentile(relative, 99.5)) * 1.15 + 2))
+        self.viewbox.setYRange(0, ymax, padding=0)
+        # Keep the user-selected horizontal viewport; clamp data to the chosen band.
+        xr = self.viewbox.viewRange()[0]
+        if xr[0] < self.lo.value() or xr[1] > self.hi.value():
+            self.viewbox.setXRange(self.lo.value(), self.hi.value(), padding=0)
 
     def parse_lines(self, lines):
-        """Parse a batch of hackrf_sweep CSV rows and repaint once per batch."""
-        batch_x = []
-        batch_y = []
+        batch_x, batch_y = [], []
         for line in lines:
             try:
                 row = next(csv.reader([line]))
@@ -340,34 +441,80 @@ class Main(QMainWindow):
                 batch_x.extend(fx.tolist())
                 batch_y.extend(values)
             except (ValueError, TypeError, csv.Error):
-                # hackrf_sweep may emit startup/status lines that are not CSV data.
                 continue
+        if batch_x:
+            self._add_spectrum(batch_x, batch_y)
 
-        if not batch_x:
+    def generate_test_spectrum(self):
+        lo, hi = self.lo.value(), self.hi.value()
+        step = max(self.bin.value() / 1e6, (hi - lo) / 6000, 0.002)
+        x = np.arange(lo, hi, step, dtype=np.float32)
+        if not len(x):
             return
+        rng = np.random.default_rng(int(time.monotonic() * 10) % 100000)
+        y = -92.0 + rng.normal(0, 1.15, len(x))
+        self.test_phase += 0.15
+        signals = [
+            (1900.0, 1.2, 18.0, 2.0),
+            (2400.0, 0.8, 24.0, 1.1),
+            (3500.0, 0.10, 30.0, 0.0),
+            (5800.0, 1.5, 21.0, 2.8),
+        ]
+        for center, width, level, pulse_rate in signals:
+            active = pulse_rate == 0 or (np.sin(self.test_phase * pulse_rate) > 0.15)
+            if active:
+                y += level * np.exp(-0.5 * ((x - center) / width) ** 2)
+        self._add_spectrum(x, y)
 
-        self.x.extend(batch_x)
-        self.y.extend(batch_y)
-        # Bound memory and plotting cost during long-running sweeps.
-        if len(self.x) > 120000:
-            self.x = self.x[-80000:]
-            self.y = self.y[-80000:]
+    def spectrum_hover(self, scene_pos):
+        if not self.curve.xData is not None or len(self.x) < 2:
+            return
+        if not self.plot.sceneBoundingRect().contains(scene_pos):
+            return
+        point = self.viewbox.mapSceneToView(scene_pos)
+        idx = int(np.argmin(np.abs(np.asarray(self.x) - point.x())))
+        if idx >= len(self.x):
+            return
+        level = self.y[idx]
+        if level < 5:
+            return
+        freq = self.x[idx]
+        name = self.identify_signal(freq)
+        QToolTip.showText(
+            self.plot.mapToGlobal(self.plot.plotItem.vb.mapViewToScene(point).toPoint()),
+            f"{freq:.3f} МГц · +{level:.1f} дБ над шумом\\n{name}"
+        )
 
-        x = np.asarray(self.x, dtype=np.float32)
-        y = np.asarray(self.y, dtype=np.float32)
-        order = np.argsort(x)
-        self.curve.setData(x[order], y[order], skipFiniteCheck=True)
+    @staticmethod
+    def identify_signal(freq):
+        bands = [
+            (1850, 1990, "Возможна сотовая связь LTE/UMTS (диапазон около 1.8–1.9 ГГц)."),
+            (2300, 2500, "Возможны Wi‑Fi 2.4 ГГц или другие ISM-устройства."),
+            (3300, 3800, "Возможна связь 5G NR в диапазоне n78 или фиксированные радиолинии."),
+            (5725, 5875, "Возможны Wi‑Fi 5 ГГц или устройства диапазона ISM."),
+        ]
+        for low, high, hint in bands:
+            if low <= freq <= high:
+                return hint + " Это ориентировочная классификация по частоте, не декодирование."
+        return "Неизвестный сигнал: для определения нужны полоса, модуляция и временной профиль."
 
-    def set_band_selection(self, low, high):
-        low, high = max(1.0, low), min(6000.0, high)
+    def clear_band_selection(self):
+        self.region.hide()
+        self.record_button.setEnabled(False)
+        self.selection.setText("Выделение полосы…")
+
+    def update_band_selection(self, low, high, finished=False):
+        low, high = max(self.lo.value(), low), min(self.hi.value(), high)
         if high <= low:
+            self.region.hide()
+            self.record_button.setEnabled(False)
             return
         self.region.setRegion((low, high))
         self.region.show()
-        self.record_button.setEnabled(True)
+        self.record_button.setEnabled(finished)
         self.selection.setText(
-            f"Выбрана полоса: {low:.6f}–{high:.6f} MHz "
-            f"(ширина {high-low:.6f} MHz)."
+            f"Выделение: {low:.6f}–{high:.6f} МГц "
+            f"(ширина {high-low:.6f} МГц)"
         )
 
     def menu(self, pos):
@@ -481,8 +628,7 @@ class Main(QMainWindow):
             QMessageBox.critical(self, "Запись", str(e))
 
     def closeEvent(self, e):
-        if self.sweep_proc and self.sweep_proc.poll() is None:
-            self.sweep_proc.terminate()
+        self.stop_spectrum()
         self.tx.close()
         e.accept()
 
