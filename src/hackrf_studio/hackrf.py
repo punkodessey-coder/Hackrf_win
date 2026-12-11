@@ -7,27 +7,31 @@ from pathlib import Path
 
 def _tool_candidates(name):
     exe = name + (".exe" if os.name == "nt" else "")
-    candidates = []
+    app_dir = Path(sys.executable).resolve().parent
+    project_dir = Path(__file__).resolve().parents[2]
+    candidates = [
+        app_dir / "tools" / exe,       # bundled with the installed application
+        project_dir / "tools" / exe,   # local development build
+    ]
     configured = os.environ.get("HACKRF_TOOLS_DIR", "").strip()
     if configured:
         candidates.append(Path(configured) / exe)
-    app_dir = Path(sys.executable).resolve().parent
     candidates.extend([
-        app_dir / "tools" / exe, app_dir / exe, app_dir.parent / "tools" / exe,
-        Path(r"C:\Program Files\HackRF\bin") / exe,
-        Path(r"C:\Program Files\Great Scott Gadgets\HackRF\bin") / exe,
-        Path(r"C:\Program Files (x86)\HackRF\bin") / exe,
+        app_dir / exe,
+        app_dir.parent / "tools" / exe,
+        Path(r"C:\\Program Files\\HackRF\\bin") / exe,
+        Path(r"C:\\Program Files\\Great Scott Gadgets\\HackRF\\bin") / exe,
+        Path(r"C:\\Program Files (x86)\\HackRF\\bin") / exe,
     ])
     found = shutil.which(exe)
     if found:
-        candidates.insert(0, Path(found))
+        candidates.append(Path(found))
     seen = set()
     for candidate in candidates:
         key = str(candidate).lower()
         if key not in seen and candidate.is_file():
             seen.add(key)
             yield str(candidate)
-
 
 def tool(name):
     found = next(_tool_candidates(name), None)
