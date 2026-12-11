@@ -487,10 +487,25 @@ class Main(QMainWindow):
         if level < 5:
             return
         freq = self.x[idx]
+        # Estimate temporal stability from repeated observations in the accumulation window.
+        history = []
+        for stamp, hx, hy in self.accumulated:
+            if len(hx):
+                j = int(np.argmin(np.abs(hx - freq)))
+                if abs(float(hx[j]) - freq) <= 0.25:
+                    history.append(float(hy[j]))
+        behavior = "устойчивый/непрерывный профиль"
+        if len(history) >= 3:
+            spread = float(np.std(history))
+            active = sum(value > 5 for value in history) / len(history)
+            if spread >= 3.0 and active < 0.8:
+                behavior = "изменяющийся или импульсный/пакетный профиль"
+            elif spread >= 3.0:
+                behavior = "заметно меняющийся во времени профиль"
         name = self.identify_signal(freq)
         QToolTip.showText(
             self.plot.mapToGlobal(self.plot.plotItem.vb.mapViewToScene(point).toPoint()),
-            f"{freq:.3f} МГц · +{level:.1f} дБ над шумом\\n{name}"
+            f"{freq:.3f} МГц · +{level:.1f} дБ над шумом\\n{name}\\nПо накоплению: {behavior}"
         )
 
     @staticmethod
