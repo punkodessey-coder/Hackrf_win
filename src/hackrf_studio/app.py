@@ -386,7 +386,12 @@ class Main(QMainWindow):
         if self.sweep_proc and self.sweep_proc.poll() is None:
             self.sweep_proc.terminate()
         self.sweep_proc = None
+        was_test = self.test_mode
+        self.test_mode = False
         self.scan.setText("Получить спектр")
+        if was_test:
+            self.status.setText("● Тестовый источник остановлен")
+            self.status.setStyleSheet("color:#55b9ee")
         self.write_log("Spectrum stopped.")
 
     def _add_spectrum(self, x, y):
