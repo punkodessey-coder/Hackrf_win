@@ -284,12 +284,12 @@ class Main(QMainWindow):
         self.plot.setLabel("bottom", "Частота", units="МГц")
         self.plot.setLabel("left", "Уровень относительно шума", units="дБ")
         self.curve = self.plot.plot(
-            [], [], pen=pg.mkPen(190, 195, 202, 150, width=1.35),
-            antialias=True, connect="finite"
+            [], [], pen=pg.mkPen(190, 195, 202, 135, width=1.25),
+            antialias=False, connect="finite"
         )
         self.zero_curve = self.plot.plot([], [], pen=None)
         self.fill = pg.FillBetweenItem(
-            self.curve, self.zero_curve, brush=pg.mkBrush(185, 190, 198, 24)
+            self.curve, self.zero_curve, brush=pg.mkBrush(185, 190, 198, 34)
         )
         self.plot.addItem(self.fill)
         self.plot.setDownsampling(auto=True, mode="peak")
@@ -345,8 +345,9 @@ class Main(QMainWindow):
         self.log.appendPlainText(time.strftime("%H:%M:%S ") + s)
 
     def open_transmitter(self):
-        low, high = self.region.getRegion() if self.region.isVisible() else (self.lo.value(), self.hi.value())
-        self.tx.set_spectrum_defaults((low+high)/2, high-low)
+        if self.region.isVisible():
+            low, high = self.region.getRegion()
+            self.tx.set_spectrum_defaults((low+high)/2, high-low)
         self.tx.show()
         self.tx.raise_()
         self.tx.activateWindow()
