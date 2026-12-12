@@ -53,6 +53,9 @@ class BufferAnalysisWindow(QMainWindow):
         self.proc = None
         self.capture_thread = None
         self.stop_event = threading.Event()
+        self.buffer_arrived.connect(self._add_table_row)
+        self.capture_error.connect(lambda message: QMessageBox.critical(self, "Захват IQ", message))
+        self.capture_stopped.connect(self._capture_stopped_ui)
         self.session_dir = Path(tempfile.mkdtemp(prefix="hackrf_buffers_"))
         self.buffers = []
         self.selected_iq = None
@@ -115,7 +118,7 @@ class BufferAnalysisWindow(QMainWindow):
             gl.addLayout(bar)
             plot = pg.PlotWidget()
             plot.setBackground("#18232d"); plot.showGrid(x=True, y=True, alpha=.25)
-            plot.setLabel("bottom", xlab); plot.setLabel("left", ylab)
+            plot.setLabel("bottom", xlab, units=("мкс" if key == "phase" else "с")); plot.setLabel("left", ylab)
             plot.getAxis("bottom").enableAutoSIPrefix(False)
             plot.getAxis("left").enableAutoSIPrefix(False)
             gl.addWidget(plot)
@@ -142,6 +145,8 @@ class BufferAnalysisWindow(QMainWindow):
             return
         self.center_hz = self.center.value() * 1e6
         self.sample_rate = float(rate)
+        self.low_mhz = self.center_hz / 1e6 - self.sample_rate / 2e6
+        self.high_mhz = self.center_hz / 1e6 + self.sample_rate / 2e6
         self.buffer_ms = self.buffer.value()
         samples = int(round(rate * self.buffer_ms / 1000.0))
         if samples < 32:
@@ -269,6 +274,8 @@ class BufferAnalysisWindow(QMainWindow):
         # Instantaneous baseband frequency from phase derivative, expressed as RF.
         phase_step = np.angle(z[1:] * np.conj(z[:-1]))
         freq = self.center_hz / 1e6 + phase_step * self.sample_rate / (2*np.pi*1e6)
+        # Discard phase-difference outliers outside the selected instantaneous RF span.
+        freq[(freq < self.low_mhz) | (freq > self.high_mhz)] = np.nan
         freq_x = (np.arange(len(freq), dtype=np.float64) + .5) / self.sample_rate
         fstride = max(1, len(freq)//12000)
         freq_x, freq_y = freq_x[::fstride], freq[::fstride]
