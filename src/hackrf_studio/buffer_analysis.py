@@ -16,32 +16,28 @@ from PySide6.QtWidgets import (
 from . import hackrf
 
 
-def _metrics(iq, sample_rate):
+def _metrics(iq, sample_rate, threshold_dbfs=-42.0):
     z = np.asarray(iq, dtype=np.complex64)
     amp = np.abs(z)
-    # A short moving average makes pulse edges less sensitive to carrier ripple.
     smooth = max(1, min(256, int(sample_rate * 0.5e-6)))
-    env = np.convolve(amp, np.ones(smooth, dtype=np.float32) / smooth, mode="same") if smooth > 1 else amp
-    floor = float(np.percentile(env, 20))
-    peak = float(np.percentile(env, 99.5))
-    threshold = floor + max((peak - floor) * 0.30, 1e-8)
-    contrast = (peak - floor) / max(peak, 1e-8)
+    if smooth > 1 and len(amp):
+        cs = np.cumsum(np.r_[0.0, amp], dtype=np.float64)
+        left = np.maximum(0, np.arange(len(amp)) - smooth // 2)
+        right = np.minimum(len(amp), left + smooth)
+        env = ((cs[right] - cs[left]) / np.maximum(1, right-left)).astype(np.float32)
+    else:
+        env = amp
+    floor = float(np.percentile(env, 20)) if len(env) else 0.0
+    peak = float(np.percentile(env, 99.5)) if len(env) else 0.0
+    threshold = float(10.0 ** (float(threshold_dbfs) / 20.0))
     active = env > threshold
-    # A nearly constant envelope is treated as CW/non-pulsed, not as one giant pulse.
-    if contrast < 0.08:
-        active[:] = False
     edges = np.diff(np.r_[False, active, False].astype(np.int8))
     starts = np.flatnonzero(edges == 1)
     ends = np.flatnonzero(edges == -1)
     widths = (ends - starts) / sample_rate
     centers = (starts + ends) * 0.5 / sample_rate
     periods = np.diff(centers)
-    return {
-        "env": env, "starts": starts, "ends": ends, "widths": widths,
-        "centers": centers, "periods": periods, "threshold": threshold,
-        "rms": float(np.sqrt(np.mean(amp * amp))),
-        "peak": float(np.max(amp)), "floor": floor,
-    }
+    return {"env": env, "starts": starts, "ends": ends, "widths": widths, "centers": centers, "periods": periods, "threshold": threshold, "threshold_dbfs": float(threshold_dbfs), "rms": float(np.sqrt(np.mean(amp * amp))) if len(amp) else 0.0, "peak": float(np.max(amp)) if len(amp) else 0.0, "floor": floor}
 
 
 class BufferAnalysisWindow(QMainWindow):
