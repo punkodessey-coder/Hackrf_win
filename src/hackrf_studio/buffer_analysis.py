@@ -180,10 +180,9 @@ class BufferAnalysisWindow(QMainWindow):
                         chunk = stream.read(bytes_per_buffer)
                     if len(chunk) == bytes_per_buffer:
                         offset += bytes_per_buffer
-                        raw = np.frombuffer(chunk, dtype=np.int8).astype(np.float32)
-                        iq = ((raw[0::2] + 1j * raw[1::2]) / 128.0).astype(np.complex64)
+                        raw = np.frombuffer(chunk, dtype=np.int8).copy()
                         index += 1
-                        self._emit_buffer(index, (index - 1) * self.buffer_ms / 1000.0, iq)
+                        self._emit_buffer(index, (index - 1) * self.buffer_ms / 1000.0, raw)
                         continue
                 if self.proc and self.proc.poll() is not None:
                     break
@@ -198,37 +197,27 @@ class BufferAnalysisWindow(QMainWindow):
                     stream.seek(offset); chunk = stream.read(bytes_per_buffer)
                 if len(chunk) != bytes_per_buffer: break
                 offset += bytes_per_buffer
-                raw = np.frombuffer(chunk, dtype=np.int8).astype(np.float32)
-                iq = ((raw[0::2] + 1j * raw[1::2]) / 128.0).astype(np.complex64)
+                raw = np.frombuffer(chunk, dtype=np.int8).copy()
                 index += 1
-                self._emit_buffer(index, (index - 1) * self.buffer_ms / 1000.0, iq)
+                self._emit_buffer(index, (index - 1) * self.buffer_ms / 1000.0, raw)
                 size = raw_path.stat().st_size
         except Exception:
             pass
         self._emit_stopped()
 
-    def _emit_buffer(self, index, elapsed, iq):
-        # Digitally isolate only the selected RF span before deriving amplitude,
-        # pulse timing, instantaneous frequency and intra-pulse phase.
-        n = len(iq)
-        if n:
-            offsets = np.fft.fftfreq(n, d=1.0/self.sample_rate)
-            half_bw = (self.high_mhz - self.low_mhz) * 0.5e6
-            transition = max(self.sample_rate * 0.005, 1.0)
-            absf = np.abs(offsets)
-            mask = np.ones(n, dtype=np.float32)
-            mask[absf > half_bw + transition] = 0.0
-            edge = (absf > half_bw - transition) & (absf <= half_bw + transition)
-            mask[edge] = 0.5 * (1.0 + np.cos(np.pi * (absf[edge] - (half_bw-transition)) / (2*transition)))
-            iq = np.fft.ifft(np.fft.fft(iq) * mask).astype(np.complex64)
+    def _emit_buffer(self, index, elapsed, raw_iq):
+        # Persist compact native HackRF int8 IQ immediately. Heavy filtering and
+        # analysis are deferred until the user selects a row in the table.
         name = f"buffer_{index:07d}.npy"
         path = self.session_dir / name
-        np.save(path, iq, allow_pickle=False)
-        met = _metrics(iq, self.sample_rate)
-        record = {"index": index, "elapsed": elapsed, "duration": len(iq)/self.sample_rate,
-                  "rms": met["rms"], "peak": met["peak"], "pulse_count": len(met["widths"]),
-                  "pri": float(np.mean(met["periods"])) if len(met["periods"]) else None,
-                  "file": name}
+        np.save(path, np.asarray(raw_iq, dtype=np.int8), allow_pickle=False)
+        i = raw_iq[0::2].astype(np.float32)
+        q = raw_iq[1::2].astype(np.float32)
+        amp2 = i*i + q*q
+        record = {"index": index, "elapsed": elapsed, "duration": len(raw_iq)/2/self.sample_rate,
+                  "rms": float(np.sqrt(np.mean(amp2))) if len(amp2) else 0.0,
+                  "peak": float(np.sqrt(np.max(amp2))) if len(amp2) else 0.0,
+                  "pulse_count": "—", "pri": None, "file": name}
         self.buffers.append(record)
         self.buffer_arrived.emit(record)
 
@@ -260,8 +249,24 @@ class BufferAnalysisWindow(QMainWindow):
             return
         rec = self.buffers[row]
         try:
-            self.selected_iq = np.load(self.session_dir / rec["file"], allow_pickle=False)
+            raw = np.load(self.session_dir / rec["file"], allow_pickle=False).astype(np.int8)
+            self.selected_iq = ((raw[0::2].astype(np.float32) + 1j * raw[1::2].astype(np.float32)) / 128.0).astype(np.complex64)
+            # Apply a smooth digital passband matching the selected RF span.
+            n = len(self.selected_iq)
+            offsets = np.fft.fftfreq(n, d=1.0/self.sample_rate)
+            half_bw = (self.high_mhz-self.low_mhz)*0.5e6
+            transition = max(self.sample_rate*0.005, 1.0)
+            absf = np.abs(offsets)
+            mask = np.ones(n, dtype=np.float32)
+            mask[absf > half_bw+transition] = 0.0
+            edge = (absf > half_bw-transition) & (absf <= half_bw+transition)
+            mask[edge] = .5*(1+np.cos(np.pi*(absf[edge]-(half_bw-transition))/(2*transition)))
+            self.selected_iq = np.fft.ifft(np.fft.fft(self.selected_iq)*mask).astype(np.complex64)
             self.selected_metrics = _metrics(self.selected_iq, self.sample_rate)
+            rec["pulse_count"] = len(self.selected_metrics["widths"])
+            rec["pri"] = float(np.mean(self.selected_metrics["periods"])) if len(self.selected_metrics["periods"]) else None
+            self.table.item(row, 5).setText(str(rec["pulse_count"]))
+            self.table.item(row, 6).setText("—" if rec["pri"] is None else f'{rec["pri"]*1000:.4f}')
             self.render_selected()
         except Exception as exc:
             self.status.setText("Ошибка загрузки буфера: " + str(exc))
@@ -372,6 +377,8 @@ class BufferAnalysisWindow(QMainWindow):
             self.buffers = list(manifest["buffers"])
             self.center.setValue(self.center_hz/1e6); self.rate.setValue(self.sample_rate/1e6)
             self.buffer.setValue(self.buffer_ms)
+            self.low_mhz = float(manifest.get("low_mhz", self.center_hz/1e6-self.sample_rate/2e6))
+            self.high_mhz = float(manifest.get("high_mhz", self.center_hz/1e6+self.sample_rate/2e6))
             self.table.setRowCount(0)
             for rec in self.buffers: self._add_table_row(rec)
             if self.buffers: self.table.selectRow(0)
