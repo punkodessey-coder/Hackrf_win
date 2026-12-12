@@ -409,6 +409,25 @@ class BufferAnalysisWindow(QMainWindow):
     def _set_data(self, key, x, y):
         idx = self.plot_labels.index(key)
         item = self.plot_items[idx]
+        if key == "freq":
+            # Frequency is a dwell/step parameter, so draw a true staircase
+            # rather than disconnected noisy point samples.
+            x = np.asarray(x, dtype=np.float64)
+            y = np.asarray(y, dtype=np.float64)
+            valid = np.isfinite(y)
+            x, y = x[valid], y[valid]
+            if len(x) > 1:
+                mids = (x[:-1] + x[1:]) * 0.5
+                sx = np.empty(len(x)*2, dtype=np.float64)
+                sy = np.empty(len(y)*2, dtype=np.float64)
+                sx[0] = x[0]; sx[1:-1:2] = mids; sx[2::2] = x[1:]
+                sy[0::2] = y; sy[1::2] = y[:-1]
+                item.setData(sx, sy, pen=pg.mkPen(190,195,202,210,width=2), symbol=None, connect="finite")
+            elif len(x) == 1:
+                item.setData(x, y, pen=None, symbol="o", symbolSize=4)
+            else:
+                item.setData([], [])
+            return
         if self.plot_modes[idx].isChecked():
             if len(x):
                 base = float(np.nanmin(y))
