@@ -373,31 +373,29 @@ class BufferAnalysisWindow(QMainWindow):
             pri_y = m["periods"] * 1e6
         else:
             pri_x, pri_y = np.array([]), np.array([])
-        # Robust instantaneous-frequency estimator.
-        # A single-sample phase derivative is extremely noisy at low SNR and
-        # produces the cloud of points seen on stepped-FM signals. Average the
-        # complex phase increments over short overlapping windows instead.
-        window = max(256, int(self.sample_rate * 100e-6))  # 100 us, << 10 ms dwell
-        window = min(window, max(256, len(z)//4))
-        hop = max(1, window//2)
+        # Estimate frequency from a linear fit to unwrapped baseband phase.
+        # This is much less noisy than differentiating adjacent samples and
+        # preserves 10 ms frequency dwells / LFM ramps.
+        window = max(512, int(self.sample_rate * 100e-6))
+        window = min(window, max(512, len(z)//2))
+        hop = max(1, window//4)
         freq_x_list, freq_list = [], []
         for begin in range(0, max(1, len(z)-window+1), hop):
             part = z[begin:begin+window]
-            if len(part) < 2:
+            if len(part) < 16:
                 continue
-            # Weighted circular mean of adjacent-sample phase increments.
-            cross = part[1:] * np.conj(part[:-1])
-            corr = np.sum(cross, dtype=np.complex128)
-            coherence = abs(corr) / (np.sum(np.abs(cross)) + 1e-20)
-            if coherence < 0.12 or abs(corr) < 1e-12:
-                estimate = np.nan
-            else:
-                estimate = self.center_hz/1e6 + np.angle(corr)*self.sample_rate/(2*np.pi*1e6)
+            ph = np.unwrap(np.angle(part)).astype(np.float64)
+            # Linear phase slope (rad/sample), least-squares, local frequency.
+            xx = np.arange(len(ph), dtype=np.float64)
+            xx -= xx.mean()
+            ph -= ph.mean()
+            denom = float(np.dot(xx, xx))
+            slope = float(np.dot(xx, ph) / denom) if denom else np.nan
+            estimate = self.center_hz/1e6 + slope*self.sample_rate/(2*np.pi*1e6)
             freq_list.append(estimate)
             freq_x_list.append((begin + (len(part)-1)*0.5)/self.sample_rate)
         freq_x = np.asarray(freq_x_list, dtype=np.float64)
         freq_y = np.asarray(freq_list, dtype=np.float64)
-        # Keep only values belonging to the selected RF passband.
         freq_y[(freq_y < self.low_mhz) | (freq_y > self.high_mhz)] = np.nan
         self._set_data("amp", amp_x, amp_y)
         self.threshold_line.setValue(10.0 ** (self.threshold_dbfs/20.0))
@@ -409,6 +407,10 @@ class BufferAnalysisWindow(QMainWindow):
     def _set_data(self, key, x, y):
         idx = self.plot_labels.index(key)
         item = self.plot_items[idx]
+        if key == "phase":
+            # Phase is a continuous waveform, not a cloud of disconnected dots.
+            item.setData(np.asarray(x), np.asarray(y), pen=pg.mkPen(120,220,255,230,width=2), symbol=None, connect="finite")
+            return
         if key == "freq":
             # Frequency is a dwell/step parameter, so draw a true staircase
             # rather than disconnected noisy point samples.
@@ -454,13 +456,17 @@ class BufferAnalysisWindow(QMainWindow):
             pulse_idx = int(np.argmin(np.abs(m["centers"] - t)))
             start, end = int(m["starts"][pulse_idx]), int(m["ends"][pulse_idx])
         else:
-            center = int(np.clip(t * self.sample_rate, 0, len(z)-1))
-            half = max(16, int(self.sample_rate * .00025))
-            start, end = max(0, center-half), min(len(z), center+half)
+            # For continuous or stepped-FM signals there is no pulse gate:
+            # show the complete buffer so the phase curvature is visible.
+            start, end = 0, len(z)
         if end <= start: return
         pulse = z[start:end]
-        stride = max(1, len(pulse)//12000)
-        phase = np.unwrap(np.angle(pulse[::stride]))
+        stride = max(1, len(pulse)//20000)
+        # Unwrapped phase is the integral of instantaneous frequency:
+        # CW -> straight line, LFM -> parabola, stepped-FM -> piecewise slopes.
+        phase = np.unwrap(np.angle(pulse[::stride]).astype(np.float64))
+        # Remove only the arbitrary initial phase, never detrend the curve.
+        phase -= phase[0]
         x = np.arange(len(phase), dtype=np.float64) * stride / self.sample_rate * 1e6
         self._set_data("phase", x, phase)
 
