@@ -162,7 +162,7 @@ class BufferAnalysisWindow(QMainWindow):
             QMessageBox.critical(self, "HackRF", str(exc)); return
         self.stop_event.clear()
         self.start_button.setEnabled(False); self.stop_button.setEnabled(True)
-        self.status.setText(f"Захват: {self.center_hz/1e6:.6f} МГц, {rate/1e6:.3f} МГц, {self.buffer_ms:g} мс на буфер.")
+        self.status.setText(f"Захват: {self.center_hz/1e6:.6f} МГц, {rate/1e6:.3f} МГц, {self.buffer_ms:g} мс на буфер. Полоса анализа: {self.low_mhz:.6f}–{self.high_mhz:.6f} МГц.")
         self.capture_thread = threading.Thread(target=self._read_stream, args=(raw_path, samples), daemon=True)
         self.capture_thread.start()
 
@@ -284,8 +284,10 @@ class BufferAnalysisWindow(QMainWindow):
             width_x = m["starts"] / self.sample_rate
             width_y = m["widths"] * 1e6
         else:
+            # Continuous-wave / non-pulsed capture: show one sample-duration
+            # point at every time position instead of inventing pulse widths.
             width_x = sample_t
-            width_y = sample_t * 1e6
+            width_y = np.full_like(sample_t, 1e6 / self.sample_rate)
         # PRI is defined only between pulse centers; no fabricated values for CW.
         if len(m["periods"]):
             pri_x = m["centers"][1:]
