@@ -16,6 +16,7 @@ from PySide6.QtWidgets import *
 from . import hackrf
 from .formats import iq_to_wav, wav_to_iq
 from .signal_analysis import SignalAnalysisWindow
+from .buffer_analysis import BufferAnalysisWindow
 
 
 class Bus(QObject):
@@ -274,6 +275,7 @@ class Main(QMainWindow):
         self.bus.analysis_ready.connect(self.show_signal_analysis)
         self.bus.analysis_error.connect(lambda message: QMessageBox.critical(self, 'Анализ сигнала', message))
         self.analysis_windows = []
+        self.buffer_analysis_windows = []
         self.sweep_proc = None
         self.x = []
         self.y = []
@@ -683,46 +685,18 @@ class Main(QMainWindow):
             return
         low, high = self.region.getRegion()
         width = high - low
-        rate_mhz = max(2.0, width * 1.25)
-        if rate_mhz > 20.0:
-            QMessageBox.warning(self, "Слишком широкая полоса", "Выделенная полоса шире доступной полосы захвата HackRF. Уменьшите выделение до 16 МГц или менее.")
+        if width <= 0 or width > 16.0:
+            QMessageBox.warning(self, "Полоса", "Для анализа полоса должна быть не шире 16 МГц (практический предел HackRF).")
             return
-        sample_rate = int(round(rate_mhz * 1e6))
-        center_hz = int(round((low + high) * 0.5 * 1e6))
-        duration = 0.5
-        samples = int(sample_rate * duration)
-        fd, filename = tempfile.mkstemp(suffix=".iq")
-        os.close(fd)
-        raw_path = Path(filename)
-        self.analyze_band_button.setEnabled(False)
-        self.write_log(f"Starting IQ capture for analysis: {low:.6f}–{high:.6f} MHz, {rate_mhz:.3f} MS/s.")
-        try:
-            proc = hackrf.record(center_hz, sample_rate, duration, raw_path, 16, 16)
-        except Exception as exc:
-            raw_path.unlink(missing_ok=True)
-            self.analyze_band_button.setEnabled(True)
-            QMessageBox.critical(self, "Захват IQ", str(exc))
-            return
-
-        def worker():
-            try:
-                output, _ = proc.communicate()
-                if proc.returncode:
-                    raise RuntimeError(f"HackRF capture failed: {(output or '')[-800:]}")
-                raw = np.fromfile(raw_path, dtype=np.int8)
-                raw_path.unlink(missing_ok=True)
-                if raw.size < 4096:
-                    raise RuntimeError("HackRF вернул слишком мало IQ-данных.")
-                raw = raw[:raw.size - raw.size % 2].astype(np.float32)
-                iq = (raw[0::2] + 1j * raw[1::2]).astype(np.complex64) / 128.0
-                self.bus.analysis_ready.emit(iq, float(sample_rate), float(center_hz), "")
-            except Exception as exc:
-                raw_path.unlink(missing_ok=True)
-                self.bus.analysis_error.emit(str(exc))
-            finally:
-                self.bus.log.emit("IQ analysis capture finished.")
-
-        threading.Thread(target=worker, daemon=True).start()
+        window = BufferAnalysisWindow(low, high, self)
+        window.center.setValue((low + high) / 2)
+        window.rate.setValue(float(np.clip(width * 1.25, 2.0, 20.0)))
+        window.buffer.setValue(10.0)
+        window.show()
+        window.raise_()
+        window.activateWindow()
+        self.buffer_analysis_windows.append(window)
+        self.write_log(f"Opened timed buffer analysis for {low:.6f}–{high:.6f} MHz; default buffer 10 ms.")
 
     def show_signal_analysis(self, iq, sample_rate, center_hz, source_path):
         self.analyze_band_button.setEnabled(self.region.isVisible())
