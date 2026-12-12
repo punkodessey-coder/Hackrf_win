@@ -7,7 +7,7 @@ from pathlib import Path
 
 import numpy as np
 import pyqtgraph as pg
-from PySide6.QtCore import Qt, Signal, QObject
+from PySide6.QtCore import Qt, Signal, QObject, QTimer
 from PySide6.QtWidgets import (
     QMainWindow, QWidget, QVBoxLayout, QHBoxLayout, QLabel, QPushButton,
     QTableWidget, QTableWidgetItem, QFileDialog, QMessageBox, QDoubleSpinBox,
@@ -42,8 +42,14 @@ def _metrics(iq, sample_rate, threshold_dbfs=-42.0):
 
 class BufferAnalysisWindow(QMainWindow):
     """Continuous IQ capture split into fixed-duration buffers and a five-plot inspector."""
-    def __init__(self, low_mhz, high_mhz, parent=None):
+    def __init__(self, low_mhz, high_mhz, parent=None, test_mode=False):
         super().__init__(parent)
+        self.test_mode = bool(test_mode)
+        self.test_timer = QTimer(self)
+        self.test_timer.setInterval(100)
+        self.test_timer.timeout.connect(self._generate_test_iq)
+        self.test_counter = 0
+        self.threshold_dbfs = -42.0
         self.low_mhz = float(low_mhz)
         self.high_mhz = float(high_mhz)
         self.center_hz = (self.low_mhz + self.high_mhz) * 0.5e6
@@ -81,14 +87,16 @@ class BufferAnalysisWindow(QMainWindow):
         self.center = QDoubleSpinBox(); self.center.setRange(1, 6000); self.center.setDecimals(6)
         self.center.setSuffix(" МГц"); self.center.setValue(self.center_hz / 1e6)
         self.rate = QDoubleSpinBox(); self.rate.setRange(2, 20); self.rate.setDecimals(3)
-        self.rate.setSingleStep(.1); self.rate.setSuffix(" МГц"); self.rate.setValue(16.0)
+        self.rate.setSingleStep(1); self.rate.setDecimals(0); self.rate.setSuffix(" МГц"); self.rate.setValue(self._recommended_rate(self.high_mhz-self.low_mhz))
+        self.threshold = QDoubleSpinBox(); self.threshold.setRange(-100, 0); self.threshold.setDecimals(1); self.threshold.setSuffix(" dBFS"); self.threshold.setValue(self.threshold_dbfs)
+        self.threshold.valueChanged.connect(self._threshold_changed)
         self.buffer = QDoubleSpinBox(); self.buffer.setRange(.1, 1000); self.buffer.setDecimals(2)
         self.buffer.setSuffix(" мс"); self.buffer.setValue(10.0)
         self.start_button = QPushButton("Начать потоковый захват")
         self.start_button.clicked.connect(self.start_capture)
         self.stop_button = QPushButton("Остановить")
         self.stop_button.setEnabled(False); self.stop_button.clicked.connect(self.stop_capture)
-        for label, widget in (("Центр", self.center), ("Sample rate", self.rate), ("Буфер", self.buffer)):
+        for label, widget in (("Центр", self.center), ("Sample rate", self.rate), ("Буфер", self.buffer), ("Порог", self.threshold)):
             form.addWidget(QLabel(label)); form.addWidget(widget)
         form.addWidget(self.start_button); form.addWidget(self.stop_button)
         layout.addWidget(settings)
@@ -145,6 +153,10 @@ class BufferAnalysisWindow(QMainWindow):
             if key == "amp":
                 plot.scene().sigMouseClicked.connect(self.select_pulse_from_plot)
 
+        self.threshold_line = pg.InfiniteLine(pos=10.0**(self.threshold_dbfs/20.0), angle=0, movable=True, pen=pg.mkPen("#ffb347", width=2))
+        self.plots[0].addItem(self.threshold_line)
+        self.threshold_line.sigPositionChanged.connect(self._threshold_line_changed)
+
         actions = QHBoxLayout()
         save = QPushButton("Сохранить сессию…"); save.clicked.connect(self.save_session)
         open_btn = QPushButton("Открыть сессию…"); open_btn.clicked.connect(self.open_session)
@@ -152,7 +164,57 @@ class BufferAnalysisWindow(QMainWindow):
         layout.addLayout(actions)
         layout.addStretch(1)
 
+    @staticmethod
+    def _recommended_rate(width_mhz):
+        return next((r for r in (2, 4, 8, 10, 12, 16, 20) if width_mhz <= min(16.0, r*0.8)), 20)
+
+    def _threshold_changed(self, value):
+        self.threshold_dbfs = float(value)
+        if hasattr(self, 'threshold_line'):
+            self.threshold_line.blockSignals(True)
+            self.threshold_line.setValue(10.0 ** (self.threshold_dbfs/20.0))
+            self.threshold_line.blockSignals(False)
+        if self.selected_iq is not None: self._reanalyze_selected()
+
+    def _threshold_line_changed(self):
+        db = float(np.clip(20*np.log10(max(1e-6, float(self.threshold_line.value()))), -100, 0))
+        self.threshold.blockSignals(True); self.threshold.setValue(db); self.threshold.blockSignals(False)
+        self.threshold_dbfs = db
+        if self.selected_iq is not None: self._reanalyze_selected()
+
+    def _reanalyze_selected(self):
+        self.selected_metrics = _metrics(self.selected_iq, self.sample_rate, self.threshold_dbfs)
+        row = self.table.currentRow()
+        if 0 <= row < len(self.buffers):
+            rec = self.buffers[row]
+            rec['pulse_count'] = len(self.selected_metrics['widths'])
+            rec['pri'] = float(np.mean(self.selected_metrics['periods'])) if len(self.selected_metrics['periods']) else None
+            self.table.item(row, 5).setText(str(rec['pulse_count']))
+            self.table.item(row, 6).setText('—' if rec['pri'] is None else f'{rec["pri"]*1000:.4f}')
+        self.render_selected()
+
+    def _generate_test_iq(self):
+        rate = int(self.rate.value()*1e6)
+        n = max(256, int(rate*self.buffer.value()/1000.0))
+        t = (np.arange(n, dtype=np.float32) + self.test_counter*n) / rate
+        phase = 2*np.pi*(0.17e6*t + 0.04e6*t*t/max(t[-1], 1e-6))
+        gate = ((t % 0.002) < 0.00022).astype(np.float32)
+        gate2 = (((t + 0.00035) % 0.0037) < 0.00012).astype(np.float32)
+        env = 0.025 + 0.48*gate + 0.24*gate2
+        rng = np.random.default_rng(self.test_counter + 1234)
+        noise = (rng.normal(0, 0.012, n) + 1j*rng.normal(0, 0.012, n)).astype(np.complex64)
+        iq = (env*np.exp(1j*phase)).astype(np.complex64) + noise
+        raw = np.empty(n*2, dtype=np.int8)
+        raw[0::2] = np.clip(np.real(iq)*127, -128, 127).astype(np.int8)
+        raw[1::2] = np.clip(np.imag(iq)*127, -128, 127).astype(np.int8)
+        self.test_counter += 1
+        self._emit_buffer(len(self.buffers)+1, self.test_counter*self.buffer.value()/1000.0, raw)
     def start_capture(self):
+        if self.test_mode:
+            self.sample_rate = float(int(self.rate.value()*1e6)); self.center_hz = self.center.value()*1e6; self.buffer_ms = self.buffer.value()
+            self.start_button.setEnabled(False); self.stop_button.setEnabled(True)
+            self.status.setText('Тестовый IQ: синтетические импульсы; порог {} dBFS'.format(self.threshold_dbfs))
+            self.test_timer.start(); self._generate_test_iq(); return
         if self.proc and self.proc.poll() is None:
             return
         rate = int(round(self.rate.value() * 1e6))
@@ -161,7 +223,7 @@ class BufferAnalysisWindow(QMainWindow):
         if int(round(self.rate.value())) not in supported_rates or abs(self.rate.value() - round(self.rate.value())) > 1e-6:
             QMessageBox.warning(self, "Частота дискретизации", "HackRF поддерживает частоты дискретизации 2, 4, 8, 10, 12, 16 и 20 МГц (проверьте поддержку конкретной версии host tools).")
             return
-        if width <= 0 or width > rate / 1e6 * .8:
+        if width <= 0 or width > 16.0 or width > rate / 1e6 * .8:
             QMessageBox.warning(self, "Полоса", "Выбранная полоса не помещается с запасом в заданную частоту дискретизации. Увеличьте sample rate или сузьте полосу.")
             return
         self.center_hz = self.center.value() * 1e6
@@ -279,7 +341,7 @@ class BufferAnalysisWindow(QMainWindow):
             edge = (absf > half_bw-transition) & (absf <= half_bw+transition)
             mask[edge] = .5*(1+np.cos(np.pi*(absf[edge]-(half_bw-transition))/(2*transition)))
             self.selected_iq = np.fft.ifft(np.fft.fft(self.selected_iq)*mask).astype(np.complex64)
-            self.selected_metrics = _metrics(self.selected_iq, self.sample_rate)
+            self.selected_metrics = _metrics(self.selected_iq, self.sample_rate, self.threshold_dbfs)
             rec["pulse_count"] = len(self.selected_metrics["widths"])
             rec["pri"] = float(np.mean(self.selected_metrics["periods"])) if len(self.selected_metrics["periods"]) else None
             self.table.item(row, 5).setText(str(rec["pulse_count"]))
@@ -320,6 +382,7 @@ class BufferAnalysisWindow(QMainWindow):
         fstride = max(1, len(freq)//12000)
         freq_x, freq_y = freq_x[::fstride], freq[::fstride]
         self._set_data("amp", amp_x, amp_y)
+        self.threshold_line.setValue(10.0 ** (self.threshold_dbfs/20.0))
         self._set_data("width", width_x, width_y)
         self._set_data("pri", pri_x, pri_y)
         self._set_data("freq", freq_x, freq_y)
@@ -406,6 +469,7 @@ class BufferAnalysisWindow(QMainWindow):
             QMessageBox.critical(self, "Открытие сессии", str(exc))
 
     def stop_capture(self):
+        self.test_timer.stop()
         self.stop_event.set()
         if self.proc and self.proc.poll() is None:
             self.proc.terminate()
