@@ -462,11 +462,12 @@ class BufferAnalysisWindow(QMainWindow):
         if end <= start: return
         pulse = z[start:end]
         stride = max(1, len(pulse)//20000)
-        # Unwrapped phase is the integral of instantaneous frequency:
-        # CW -> straight line, LFM -> parabola, stepped-FM -> piecewise slopes.
-        phase = np.unwrap(np.angle(pulse[::stride]).astype(np.float64))
-        # Remove only the arbitrary initial phase, never detrend the curve.
-        phase -= phase[0]
+        # CRITICAL: unwrap at the original sample rate BEFORE decimation.
+        # Unwrapping an already decimated signal aliases the phase whenever
+        # the phase advance between displayed points exceeds pi.
+        phase_full = np.unwrap(np.angle(pulse).astype(np.float64))
+        phase_full -= phase_full[0]  # remove arbitrary initial phase only
+        phase = phase_full[::stride]
         x = np.arange(len(phase), dtype=np.float64) * stride / self.sample_rate * 1e6
         self._set_data("phase", x, phase)
 
