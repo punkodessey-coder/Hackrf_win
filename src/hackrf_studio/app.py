@@ -196,9 +196,8 @@ class TxWindow(QMainWindow):
             if sample_rate:
                 self.rate.setValue(float(sample_rate)/1e6)
             elif not meta_rate:
-                # A raw file has no sample clock metadata; suggest the lowest legal
-                # HackRF rate that gives useful margin over the measured occupied fraction.
-                self.rate.setValue(float(np.clip(max(2.0, occupied_fraction*20.0*1.25), 2.0, 20.0)))
+                # The sample clock cannot be inferred from raw IQ bytes.
+                pass)
             if center_hz:
                 self.freq.setValue(float(center_hz)/1e6)
                 center_note = f"Центральная RF-частота из метаданных: {float(center_hz)/1e6:.6f} МГц."
@@ -208,7 +207,7 @@ class TxWindow(QMainWindow):
             if sample_rate:
                 bw_note += f" ({occupied_fraction*sample_rate/1e6:.3f} МГц)."
             self.file_info.setText("Анализ завершён. " + center_note + " " + bw_note +
-                (" Частота дискретизации прочитана из WAV/метаданных." if sample_rate else " Sample rate предложен ориентировочно; для RAW IQ его исходное значение неизвестно."))
+                (" Частота дискретизации прочитана из WAV/метаданных." if sample_rate else " Для RAW BIN/PCM sample rate нельзя восстановить из отсчётов; задайте его по настройке исходной записи. После этого оценка полосы будет выражена в МГц."))
         except Exception as exc:
             QMessageBox.critical(self, "Анализ файла", str(exc))
 
