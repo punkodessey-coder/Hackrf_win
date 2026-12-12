@@ -97,6 +97,9 @@ class TxWindow(QMainWindow):
         self.rate = QComboBox()
         for x in (2, 4, 8, 10, 12, 16, 20):
             self.rate.addItem(f"{x} MS/s", x * 1000000)
+        self.file_info = QLabel("RAW IQ не содержит абсолютную RF-частоту. Частота подставляется из выделенной полосы или sidecar JSON.")
+        self.file_info.setWordWrap(True)
+        f.addRow("Метаданные", self.file_info)
         self.gain = QSpinBox()
         self.gain.setRange(0, 47)
         self.gain.setValue(0)
@@ -126,6 +129,38 @@ class TxWindow(QMainWindow):
         )
         if p:
             self.file.setText(p)
+            self.load_metadata(Path(p))
+
+    def set_spectrum_defaults(self, center_mhz, bandwidth_mhz):
+        self.freq.setValue(float(np.clip(center_mhz, 1, 6000)))
+        required = max(0.1, float(bandwidth_mhz)*1.25)
+        rates = [2,4,8,10,12,16,20]
+        self.rate.setCurrentIndex(next((i for i,v in enumerate(rates) if v >= required), len(rates)-1))
+        self.file_info.setText(f"Предложено по выбранной полосе: центр {center_mhz:.6f} МГц, ширина {bandwidth_mhz:.6f} МГц. Проверьте перед передачей.")
+
+    def load_metadata(self, path):
+        try:
+            if path.suffix.lower() == ".wav":
+                with wave.open(str(path), "rb") as wav:
+                    sr = wav.getframerate()
+                rates = [2,4,8,10,12,16,20]
+                self.rate.setCurrentIndex(min(range(len(rates)), key=lambda i: abs(rates[i]*1_000_000-sr)))
+                self.file_info.setText(f"WAV sample rate из заголовка: {sr/1e6:g} MS/s.")
+            sidecar = path.with_suffix(path.suffix + ".json")
+            if not sidecar.exists():
+                sidecar = path.with_suffix(".json")
+            if sidecar.exists():
+                meta = json.loads(sidecar.read_text(encoding="utf-8"))
+                center = meta.get("center_frequency_hz", meta.get("center_hz"))
+                sr = meta.get("sample_rate_hz", meta.get("sample_rate"))
+                if center:
+                    self.freq.setValue(float(center)/1e6)
+                if sr:
+                    rates = [2,4,8,10,12,16,20]
+                    self.rate.setCurrentIndex(min(range(len(rates)), key=lambda i: abs(rates[i]*1_000_000-float(sr))))
+                self.file_info.setText("Параметры RF/sample rate загружены из JSON sidecar.")
+        except Exception as exc:
+            self.file_info.setText(f"Ошибка чтения метаданных: {exc}")
 
     def start(self):
         if not self.confirm.isChecked():
@@ -278,14 +313,16 @@ class Main(QMainWindow):
         v.addWidget(self.plot, 1)
 
         actions = QHBoxLayout()
-        self.selection = QLabel(
-            "Полоса не выбрана. Зажми Shift и выдели диапазон левой кнопкой мыши."
-        )
+        self.selection = QLabel("Полоса не выбрана. Shift + левая кнопка мыши — выделить диапазон.")
         actions.addWidget(self.selection, 1)
-        self.record_button = QPushButton("Записать выбранную полосу…")
+        self.record_button = QPushButton("Записать полосу…")
         self.record_button.setEnabled(False)
         self.record_button.clicked.connect(self.record_band)
         actions.addWidget(self.record_button)
+        self.clear_selection_button = QPushButton("Убрать выделение")
+        self.clear_selection_button.setEnabled(False)
+        self.clear_selection_button.clicked.connect(self.clear_band_selection)
+        actions.addWidget(self.clear_selection_button)
         v.addLayout(actions)
 
         self.log = QPlainTextEdit()
@@ -306,6 +343,13 @@ class Main(QMainWindow):
 
     def write_log(self, s):
         self.log.appendPlainText(time.strftime("%H:%M:%S ") + s)
+
+    def open_transmitter(self):
+        low, high = self.region.getRegion() if self.region.isVisible() else (self.lo.value(), self.hi.value())
+        self.tx.set_spectrum_defaults((low+high)/2, high-low)
+        self.tx.show()
+        self.tx.raise_()
+        self.tx.activateWindow()
 
     def check_device(self):
         def run():
@@ -401,56 +445,52 @@ class Main(QMainWindow):
         now = time.monotonic()
         self.accumulated.append((now, np.asarray(x, dtype=np.float32),
                                  np.asarray(y, dtype=np.float32)))
-        self.refresh_accumulated()
+        # Rendering is deferred to a fixed-rate UI timer.
 
     def refresh_accumulated(self):
         if not self.accumulated:
             return
-        window = float(self.accumulation.currentData())
-        cutoff = time.monotonic() - window
+        cutoff = time.monotonic() - float(self.accumulation.currentData())
         self.accumulated = [item for item in self.accumulated if item[0] >= cutoff]
         if not self.accumulated:
             return
-        xx = np.concatenate([item[1] for item in self.accumulated])
-        yy = np.concatenate([item[2] for item in self.accumulated])
-        inside = (xx >= self.lo.value()) & (xx <= self.hi.value())
-        xx, yy = xx[inside], yy[inside]
-        if not len(xx):
+        lo, hi = self.lo.value(), self.hi.value()
+        bins = int(np.clip((hi-lo)*500, 1200, 6000))
+        sums = np.zeros(bins, dtype=np.float64)
+        counts = np.zeros(bins, dtype=np.uint32)
+        for _, hx, hy in self.accumulated:
+            valid = (hx >= lo) & (hx < hi) & np.isfinite(hy)
+            if not np.any(valid):
+                continue
+            idx = np.clip(np.floor((hx[valid]-lo)*bins/(hi-lo)).astype(np.int32),0,bins-1)
+            sums += np.bincount(idx,weights=hy[valid],minlength=bins)
+            counts += np.bincount(idx,minlength=bins).astype(np.uint32)
+        present = counts > 0
+        if present.sum() < 2:
             return
-        # Average repeated observations at the same frequency bins.
-        order = np.argsort(xx)
-        xx, yy = xx[order], yy[order]
-        rounded = np.round(xx, 6)
-        unique, inverse = np.unique(rounded, return_inverse=True)
-        sums = np.bincount(inverse, weights=yy)
-        counts = np.bincount(inverse)
-        averaged = sums / np.maximum(counts, 1)
-        # Normalize the measured noise floor to 0 dB; signals rise above it.
-        floor = float(np.percentile(averaged, 20))
-        relative = np.maximum(averaged - floor, 0.0)
-
-        # Light Gaussian smoothing removes bin-to-bin jitter while retaining
-        # narrow peaks. Edge padding avoids artificial dips at plot boundaries.
-        if len(relative) >= 5:
-            kernel_x = np.arange(-3, 4, dtype=np.float64)
-            kernel = np.exp(-0.5 * (kernel_x / 1.15) ** 2)
-            kernel /= kernel.sum()
-            padded = np.pad(relative, (3, 3), mode="edge")
-            display = np.convolve(padded, kernel, mode="valid")
+        centers = lo+(np.arange(bins,dtype=np.float32)+0.5)*(hi-lo)/bins
+        averaged = np.full(bins,np.nan,dtype=np.float32)
+        averaged[present] = (sums[present]/counts[present]).astype(np.float32)
+        first,last = np.flatnonzero(present)[[0,-1]]
+        segment = averaged[first:last+1]
+        mask = np.isfinite(segment)
+        segment[~mask] = np.interp(np.flatnonzero(~mask),np.flatnonzero(mask),segment[mask])
+        relative = np.maximum(segment-float(np.percentile(segment,20)),0.0)
+        if len(relative)>=5:
+            kernel=np.array([1,2,3,2,1],dtype=np.float32)/9.0
+            display=np.convolve(np.pad(relative,(2,2),mode="edge"),kernel,mode="valid")
         else:
-            display = relative
-
-        self.x, self.y = unique.tolist(), display.tolist()
-        self.curve.setData(unique, display, skipFiniteCheck=True)
-        self.zero_curve.setData(unique, np.zeros_like(unique), skipFiniteCheck=True)
-        ymax = max(10.0, min(100.0, float(np.percentile(display, 99.5)) * 1.15 + 2))
-        # Keep adapting the vertical scale until the user takes manual control.
+            display=relative
+        plot_x=centers[first:last+1]
+        self.x,self.y=plot_x.tolist(),display.tolist()
+        self.curve.setData(plot_x,display,skipFiniteCheck=True)
+        self.zero_curve.setData(plot_x,np.zeros_like(plot_x),skipFiniteCheck=True)
+        ymax=max(10.0,min(100.0,float(np.percentile(display,99.5))*1.15+2))
         if not self.viewbox.user_y_zoomed:
-            self.viewbox.setYRange(0, ymax, padding=0)
-        # Keep the user-selected horizontal viewport; clamp data to the chosen band.
-        xr = self.viewbox.viewRange()[0]
-        if xr[0] < self.lo.value() or xr[1] > self.hi.value():
-            self.viewbox.setXRange(self.lo.value(), self.hi.value(), padding=0)
+            self.viewbox.setYRange(0,ymax,padding=0)
+        xr=self.viewbox.viewRange()[0]
+        if xr[0]<lo or xr[1]>hi:
+            self.viewbox.setXRange(lo,hi,padding=0)
 
     def parse_lines(self, lines):
         batch_x, batch_y = [], []
@@ -542,7 +582,8 @@ class Main(QMainWindow):
     def clear_band_selection(self):
         self.region.hide()
         self.record_button.setEnabled(False)
-        self.selection.setText("Выделение полосы…")
+        self.clear_selection_button.setEnabled(False)
+        self.selection.setText("Полоса не выбрана. Shift + левая кнопка мыши — выделить диапазон.")
 
     def update_band_selection(self, low, high, finished=False):
         low, high = max(self.lo.value(), low), min(self.hi.value(), high)
@@ -553,6 +594,7 @@ class Main(QMainWindow):
         self.region.setRegion((low, high))
         self.region.show()
         self.record_button.setEnabled(finished)
+        self.clear_selection_button.setEnabled(True)
         self.selection.setText(
             f"Выделение: {low:.6f}–{high:.6f} МГц "
             f"(ширина {high-low:.6f} МГц)"
@@ -562,8 +604,13 @@ class Main(QMainWindow):
         menu = QMenu(self)
         action = menu.addAction("Записать выбранную полосу…")
         action.setEnabled(self.record_button.isEnabled())
-        if menu.exec(self.plot.mapToGlobal(pos)) == action:
+        clear_action = menu.addAction("Убрать выделение")
+        clear_action.setEnabled(self.region.isVisible())
+        chosen = menu.exec(self.plot.mapToGlobal(pos))
+        if chosen == action:
             self.record_band()
+        elif chosen == clear_action:
+            self.clear_band_selection()
 
     def record_band(self):
         if not self.region.isVisible():
