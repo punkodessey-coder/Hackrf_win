@@ -15,12 +15,15 @@ from PySide6.QtWidgets import *
 
 from . import hackrf
 from .formats import iq_to_wav, wav_to_iq
+from .signal_analysis import SignalAnalysisWindow
 
 
 class Bus(QObject):
     sweep_batch = Signal(object)
     device = Signal(bool, str)
     log = Signal(str)
+    analysis_ready = Signal(object, float, float, str)
+    analysis_error = Signal(str)
 
 
 class BandViewBox(pg.ViewBox):
@@ -268,6 +271,9 @@ class Main(QMainWindow):
         self.bus.sweep_batch.connect(self.parse_lines)
         self.bus.device.connect(self.set_device)
         self.bus.log.connect(self.write_log)
+        self.bus.analysis_ready.connect(self.show_signal_analysis)
+        self.bus.analysis_error.connect(lambda message: QMessageBox.critical(self, 'Анализ сигнала', message))
+        self.analysis_windows = []
         self.sweep_proc = None
         self.x = []
         self.y = []
@@ -373,6 +379,10 @@ class Main(QMainWindow):
         self.clear_selection_button.setEnabled(False)
         self.clear_selection_button.clicked.connect(self.clear_band_selection)
         actions.addWidget(self.clear_selection_button)
+        self.analyze_band_button = QPushButton("Анализировать выделенную полосу")
+        self.analyze_band_button.setEnabled(False)
+        self.analyze_band_button.clicked.connect(self.analyze_selected_band)
+        actions.addWidget(self.analyze_band_button)
         v.addLayout(actions)
 
         self.log = QPlainTextEdit()
@@ -632,6 +642,7 @@ class Main(QMainWindow):
         self.region.hide()
         self.record_button.setEnabled(False)
         self.clear_selection_button.setEnabled(False)
+        self.analyze_band_button.setEnabled(False)
         self.selection.setText("Полоса не выбрана. Shift + левая кнопка мыши — выделить диапазон.")
 
     def update_band_selection(self, low, high, finished=False):
@@ -639,10 +650,12 @@ class Main(QMainWindow):
         if high <= low:
             self.region.hide()
             self.record_button.setEnabled(False)
+            self.analyze_band_button.setEnabled(False)
             return
         self.region.setRegion((low, high))
         self.region.show()
         self.record_button.setEnabled(finished)
+        self.analyze_band_button.setEnabled(finished and self.source.currentData() == "hackrf")
         self.clear_selection_button.setEnabled(True)
         self.selection.setText(
             f"Выделение: {low:.6f}–{high:.6f} МГц "
@@ -660,6 +673,64 @@ class Main(QMainWindow):
             self.record_band()
         elif chosen == clear_action:
             self.clear_band_selection()
+
+    def analyze_selected_band(self):
+        if not self.region.isVisible():
+            QMessageBox.information(self, "Полоса не выбрана", "Сначала выделите полосу на спектре.")
+            return
+        if self.source.currentData() != "hackrf":
+            QMessageBox.information(self, "Тестовый источник", "Для анализа фазы и импульсов нужны реальные IQ-отсчёты. Тестовый источник формирует только изображение спектра.")
+            return
+        low, high = self.region.getRegion()
+        width = high - low
+        rate_mhz = max(2.0, width * 1.25)
+        if rate_mhz > 20.0:
+            QMessageBox.warning(self, "Слишком широкая полоса", "Выделенная полоса шире доступной полосы захвата HackRF. Уменьшите выделение до 16 МГц или менее.")
+            return
+        sample_rate = int(round(rate_mhz * 1e6))
+        center_hz = int(round((low + high) * 0.5 * 1e6))
+        duration = 0.5
+        samples = int(sample_rate * duration)
+        fd, filename = tempfile.mkstemp(suffix=".iq")
+        os.close(fd)
+        raw_path = Path(filename)
+        self.analyze_band_button.setEnabled(False)
+        self.write_log(f"Starting IQ capture for analysis: {low:.6f}–{high:.6f} MHz, {rate_mhz:.3f} MS/s.")
+        try:
+            proc = hackrf.record(center_hz, sample_rate, duration, raw_path, 16, 16)
+        except Exception as exc:
+            raw_path.unlink(missing_ok=True)
+            self.analyze_band_button.setEnabled(True)
+            QMessageBox.critical(self, "Захват IQ", str(exc))
+            return
+
+        def worker():
+            try:
+                output, _ = proc.communicate()
+                if proc.returncode:
+                    raise RuntimeError(f"HackRF capture failed: {(output or '')[-800:]}")
+                raw = np.fromfile(raw_path, dtype=np.int8)
+                raw_path.unlink(missing_ok=True)
+                if raw.size < 4096:
+                    raise RuntimeError("HackRF вернул слишком мало IQ-данных.")
+                raw = raw[:raw.size - raw.size % 2].astype(np.float32)
+                iq = (raw[0::2] + 1j * raw[1::2]).astype(np.complex64) / 128.0
+                self.bus.analysis_ready.emit(iq, float(sample_rate), float(center_hz), "")
+            except Exception as exc:
+                raw_path.unlink(missing_ok=True)
+                self.bus.analysis_error.emit(str(exc))
+            finally:
+                self.bus.log.emit("IQ analysis capture finished.")
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def show_signal_analysis(self, iq, sample_rate, center_hz, source_path):
+        self.analyze_band_button.setEnabled(self.region.isVisible())
+        window = SignalAnalysisWindow(iq, sample_rate, center_hz, source_path, self)
+        self.analysis_windows.append(window)
+        window.show()
+        window.raise_()
+        window.activateWindow()
 
     def record_band(self):
         if not self.region.isVisible():
