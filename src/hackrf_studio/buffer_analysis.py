@@ -71,7 +71,7 @@ class BufferAnalysisWindow(QMainWindow):
         self.center = QDoubleSpinBox(); self.center.setRange(1, 6000); self.center.setDecimals(6)
         self.center.setSuffix(" МГц"); self.center.setValue(self.center_hz / 1e6)
         self.rate = QDoubleSpinBox(); self.rate.setRange(2, 20); self.rate.setDecimals(3)
-        self.rate.setSingleStep(.1); self.rate.setSuffix(" МГц"); self.rate.setValue(20.0)
+        self.rate.setSingleStep(.1); self.rate.setSuffix(" МГц"); self.rate.setValue(16.0)
         self.buffer = QDoubleSpinBox(); self.buffer.setRange(.1, 1000); self.buffer.setDecimals(2)
         self.buffer.setSuffix(" мс"); self.buffer.setValue(10.0)
         self.start_button = QPushButton("Начать потоковый захват")
@@ -140,13 +140,16 @@ class BufferAnalysisWindow(QMainWindow):
             return
         rate = int(round(self.rate.value() * 1e6))
         width = self.high_mhz - self.low_mhz
+        supported_rates = (2, 4, 8, 10, 12, 16, 20)
+        if int(round(self.rate.value())) not in supported_rates or abs(self.rate.value() - round(self.rate.value())) > 1e-6:
+            QMessageBox.warning(self, "Частота дискретизации", "HackRF поддерживает частоты дискретизации 2, 4, 8, 10, 12, 16 и 20 МГц (проверьте поддержку конкретной версии host tools).")
+            return
         if width <= 0 or width > rate / 1e6 * .8:
             QMessageBox.warning(self, "Полоса", "Выбранная полоса не помещается с запасом в заданную частоту дискретизации. Увеличьте sample rate или сузьте полосу.")
             return
         self.center_hz = self.center.value() * 1e6
         self.sample_rate = float(rate)
-        self.low_mhz = self.center_hz / 1e6 - self.sample_rate / 2e6
-        self.high_mhz = self.center_hz / 1e6 + self.sample_rate / 2e6
+        # Keep the originally selected RF band, not the wider instantaneous ADC span.
         self.buffer_ms = self.buffer.value()
         samples = int(round(rate * self.buffer_ms / 1000.0))
         if samples < 32:
