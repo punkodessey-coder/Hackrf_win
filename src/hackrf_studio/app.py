@@ -93,21 +93,27 @@ class TxWindow(QMainWindow):
         self.freq.setRange(1, 6000)
         self.freq.setDecimals(6)
         self.freq.setValue(433.92)
-        self.freq.setSuffix(" MHz")
-        self.rate = QComboBox()
-        for x in (2, 4, 8, 10, 12, 16, 20):
-            self.rate.addItem(f"{x} MS/s", x * 1000000)
-        self.file_info = QLabel("RAW IQ не содержит абсолютную RF-частоту. Частота подставляется из выделенной полосы или sidecar JSON.")
+        self.freq.setSuffix(" МГц")
+        self.rate = QDoubleSpinBox()
+        self.rate.setRange(2.0, 20.0)
+        self.rate.setDecimals(3)
+        self.rate.setSingleStep(0.1)
+        self.rate.setValue(10.0)
+        self.rate.setSuffix(" МГц")
+        self.file_info = QLabel("Выберите IQ-файл и нажмите «Анализировать файл». Для BIN/PCM без метаданных абсолютная RF-частота неизвестна.")
         self.file_info.setWordWrap(True)
-        f.addRow("Метаданные", self.file_info)
+        self.analyze_button = QPushButton("Анализировать файл")
+        self.analyze_button.clicked.connect(self.analyze_file)
+        f.addRow(self.analyze_button)
+        f.addRow("Результат анализа", self.file_info)
         self.gain = QSpinBox()
         self.gain.setRange(0, 47)
         self.gain.setValue(0)
         self.confirm = QCheckBox(
             "I am authorized to transmit and use a shielded test setup / dummy load."
         )
-        f.addRow("Center frequency", self.freq)
-        f.addRow("Sample rate", self.rate)
+        f.addRow("Центральная частота", self.freq)
+        f.addRow("Частота дискретизации", self.rate)
         f.addRow("TX VGA gain", self.gain)
         f.addRow(self.confirm)
         start = QPushButton("START TRANSMISSION")
@@ -133,34 +139,78 @@ class TxWindow(QMainWindow):
 
     def set_spectrum_defaults(self, center_mhz, bandwidth_mhz):
         self.freq.setValue(float(np.clip(center_mhz, 1, 6000)))
-        required = max(0.1, float(bandwidth_mhz)*1.25)
-        rates = [2,4,8,10,12,16,20]
-        self.rate.setCurrentIndex(next((i for i,v in enumerate(rates) if v >= required), len(rates)-1))
-        self.file_info.setText(f"Предложено по выбранной полосе: центр {center_mhz:.6f} МГц, ширина {bandwidth_mhz:.6f} МГц. Проверьте перед передачей.")
+        suggested_rate = float(np.clip(bandwidth_mhz * 1.25, 2.0, 20.0))
+        self.rate.setValue(suggested_rate)
+        self.file_info.setText(f"Рекомендация по выделенной полосе: центр {center_mhz:.6f} МГц; sample rate не менее {suggested_rate:.3f} МГц. Проверьте параметры перед передачей.")
 
     def load_metadata(self, path):
+        self.file_info.setText("Файл загружен. Нажмите «Анализировать файл» для оценки полосы и параметров.")
+    
+    def analyze_file(self):
+        path = Path(self.file.text())
+        if not path.is_file():
+            QMessageBox.warning(self, "Файл", "Сначала выберите существующий IQ-файл.")
+            return
         try:
+            sample_rate = None
             if path.suffix.lower() == ".wav":
                 with wave.open(str(path), "rb") as wav:
-                    sr = wav.getframerate()
-                rates = [2,4,8,10,12,16,20]
-                self.rate.setCurrentIndex(min(range(len(rates)), key=lambda i: abs(rates[i]*1_000_000-sr)))
-                self.file_info.setText(f"WAV sample rate из заголовка: {sr/1e6:g} MS/s.")
+                    sample_rate = wav.getframerate()
+                    channels, width, frames = wav.getnchannels(), wav.getsampwidth(), wav.getnframes()
+                    if channels != 2 or width not in (1, 2):
+                        raise ValueError("Ожидается WAV с двумя каналами I/Q и 8- или 16-битными отсчётами.")
+                    raw = wav.readframes(min(frames, 2_000_000))
+                    if width == 1:
+                        data = np.frombuffer(raw, dtype=np.uint8).astype(np.float32) - 128.0
+                    else:
+                        data = np.frombuffer(raw, dtype="<i2").astype(np.float32)
+                    iq = data.reshape(-1, 2)
+            else:
+                raw = np.fromfile(path, dtype=np.int8, count=4_000_000)
+                if raw.size < 4096:
+                    raise ValueError("Файл слишком мал для анализа или пуст.")
+                if raw.size % 2:
+                    raw = raw[:-1]
+                iq = raw.reshape(-1, 2).astype(np.float32)
+            if len(iq) < 2048:
+                raise ValueError("Недостаточно IQ-отсчётов для анализа.")
+            z = (iq[:, 0] + 1j * iq[:, 1]).astype(np.complex64)
+            z -= np.mean(z)
+            n = min(262144, 1 << (len(z).bit_length()-1))
+            z = z[:n]
+            window = np.hanning(n).astype(np.float32)
+            spectrum = np.abs(np.fft.fftshift(np.fft.fft(z * window))) ** 2
+            spectrum /= max(float(np.max(spectrum)), 1e-20)
+            # Occupied bandwidth estimate: bins above -30 dB relative to the peak.
+            active = np.flatnonzero(spectrum >= 1e-3)
+            occupied_bins = max(1, int(active[-1]-active[0]+1)) if len(active) else n
+            occupied_fraction = occupied_bins / n
             sidecar = path.with_suffix(path.suffix + ".json")
             if not sidecar.exists():
                 sidecar = path.with_suffix(".json")
-            if sidecar.exists():
-                meta = json.loads(sidecar.read_text(encoding="utf-8"))
-                center = meta.get("center_frequency_hz", meta.get("center_hz"))
-                sr = meta.get("sample_rate_hz", meta.get("sample_rate"))
-                if center:
-                    self.freq.setValue(float(center)/1e6)
-                if sr:
-                    rates = [2,4,8,10,12,16,20]
-                    self.rate.setCurrentIndex(min(range(len(rates)), key=lambda i: abs(rates[i]*1_000_000-float(sr))))
-                self.file_info.setText("Параметры RF/sample rate загружены из JSON sidecar.")
+            meta = json.loads(sidecar.read_text(encoding="utf-8")) if sidecar.exists() else {}
+            center_hz = meta.get("center_frequency_hz", meta.get("center_hz"))
+            meta_rate = meta.get("sample_rate_hz", meta.get("sample_rate"))
+            if sample_rate is None and meta_rate:
+                sample_rate = float(meta_rate)
+            if sample_rate:
+                self.rate.setValue(float(sample_rate)/1e6)
+            elif not meta_rate:
+                # A raw file has no sample clock metadata; suggest the lowest legal
+                # HackRF rate that gives useful margin over the measured occupied fraction.
+                self.rate.setValue(float(np.clip(max(2.0, occupied_fraction*20.0*1.25), 2.0, 20.0)))
+            if center_hz:
+                self.freq.setValue(float(center_hz)/1e6)
+                center_note = f"Центральная RF-частота из метаданных: {float(center_hz)/1e6:.6f} МГц."
+            else:
+                center_note = "RF-центр в файле не сохранён: укажите его вручную или задайте из исходной настройки приёма."
+            bw_note = f"Оценка занятой полосы: около {occupied_fraction*100:.2f}% от sample rate."
+            if sample_rate:
+                bw_note += f" ({occupied_fraction*sample_rate/1e6:.3f} МГц)."
+            self.file_info.setText("Анализ завершён. " + center_note + " " + bw_note +
+                (" Частота дискретизации прочитана из WAV/метаданных." if sample_rate else " Sample rate предложен ориентировочно; для RAW IQ его исходное значение неизвестно."))
         except Exception as exc:
-            self.file_info.setText(f"Ошибка чтения метаданных: {exc}")
+            QMessageBox.critical(self, "Анализ файла", str(exc))
 
     def start(self):
         if not self.confirm.isChecked():
@@ -182,9 +232,10 @@ class TxWindow(QMainWindow):
                 rate = wav_to_iq(src, Path(name))
                 self.tmp = Path(name)
                 src = self.tmp
-                if rate != self.rate.currentData():
+                selected_rate = int(round(self.rate.value() * 1e6))
+                if abs(rate - selected_rate) > 1000:
                     raise ValueError(
-                        f"WAV sample rate is {rate}; select matching rate."
+                        f"WAV sample rate is {rate/1e6:g} МГц, а выбрано {self.rate.value():g} МГц. Укажите совпадающее значение."
                     )
             if QMessageBox.question(
                 self, "Final confirmation",
@@ -192,7 +243,7 @@ class TxWindow(QMainWindow):
             ) != QMessageBox.StandardButton.Yes:
                 return
             self.proc = hackrf.transmit(
-                int(self.freq.value() * 1e6), self.rate.currentData(),
+                int(self.freq.value() * 1e6), int(round(self.rate.value() * 1e6)),
                 src, self.gain.value()
             )
             self.log("TX started.")
@@ -289,7 +340,7 @@ class Main(QMainWindow):
         )
         self.zero_curve = self.plot.plot([], [], pen=None)
         self.fill = pg.FillBetweenItem(
-            self.curve, self.zero_curve, brush=pg.mkBrush(185, 190, 198, 34)
+            self.curve, self.zero_curve, brush=pg.mkBrush(190, 195, 202, 52)
         )
         self.plot.addItem(self.fill)
         self.plot.setDownsampling(auto=True, mode="peak")
@@ -486,9 +537,7 @@ class Main(QMainWindow):
         self.x,self.y=plot_x.tolist(),display.tolist()
         self.curve.setData(plot_x,display,skipFiniteCheck=True)
         self.zero_curve.setData(plot_x,np.zeros_like(plot_x),skipFiniteCheck=True)
-        ymax=max(10.0,min(100.0,float(np.percentile(display,99.5))*1.15+2))
-        if not self.viewbox.user_y_zoomed:
-            self.viewbox.setYRange(0,ymax,padding=0)
+        # Vertical range is a display preference, never auto-scaled by signal level.
         xr=self.viewbox.viewRange()[0]
         if xr[0]<lo or xr[1]>hi:
             self.viewbox.setXRange(lo,hi,padding=0)
@@ -632,13 +681,13 @@ class Main(QMainWindow):
         center.setRange(1, 6000)
         center.setDecimals(6)
         center.setValue((low + high) / 2)
-        center.setSuffix(" MHz")
-        rate = QComboBox()
-        rates = (2, 4, 8, 10, 12, 16, 20)
-        for r in rates:
-            rate.addItem(f"{r} MS/s", r * 1000000)
-        suggested = next((i for i, r in enumerate(rates) if r >= width * 1.25), 6)
-        rate.setCurrentIndex(suggested)
+        center.setSuffix(" МГц")
+        rate = QDoubleSpinBox()
+        rate.setRange(2.0, 20.0)
+        rate.setDecimals(3)
+        rate.setSingleStep(0.1)
+        rate.setSuffix(" МГц")
+        rate.setValue(float(np.clip(width * 1.25, 2.0, 20.0)))
         seconds = QDoubleSpinBox()
         seconds.setRange(0.1, 3600)
         seconds.setValue(10)
@@ -672,7 +721,7 @@ class Main(QMainWindow):
         if dialog.exec() != QDialog.DialogCode.Accepted:
             return
 
-        sample_rate = rate.currentData()
+        sample_rate = int(round(rate.value() * 1e6))
         if width > sample_rate / 1e6 * 0.8:
             QMessageBox.warning(
                 self, "Недостаточная полоса",
