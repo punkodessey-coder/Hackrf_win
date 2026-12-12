@@ -418,10 +418,8 @@ class BufferAnalysisWindow(QMainWindow):
             x, y = x[valid], y[valid]
             if len(x) > 1:
                 mids = (x[:-1] + x[1:]) * 0.5
-                sx = np.empty(len(x)*2, dtype=np.float64)
-                sy = np.empty(len(y)*2, dtype=np.float64)
-                sx[0] = x[0]; sx[1:-1:2] = mids; sx[2::2] = x[1:]
-                sy[0::2] = y; sy[1::2] = y[:-1]
+                sx = np.r_[x[0], np.repeat(mids, 2), x[-1]]
+                sy = np.repeat(y, 2)
                 item.setData(sx, sy, pen=pg.mkPen(190,195,202,210,width=2), symbol=None, connect="finite")
             elif len(x) == 1:
                 item.setData(x, y, pen=None, symbol="o", symbolSize=4)
