@@ -1,6 +1,7 @@
 from pathlib import Path
 import numpy as np
 import pyqtgraph as pg
+from PySide6.QtCore import Qt
 from PySide6.QtWidgets import QMainWindow, QWidget, QVBoxLayout, QHBoxLayout, QLabel, QPushButton, QFileDialog, QMessageBox
 
 
@@ -81,7 +82,7 @@ class SignalAnalysisWindow(QMainWindow):
         self.amp_plot.clear()
         self.phase_plot.clear()
         self.amp_plot.plot(t, result["envelope"][::stride], pen=pg.mkPen(205, 210, 218, 210, width=1))
-        self.amp_plot.addItem(pg.InfiniteLine(result["threshold"], angle=0, pen=pg.mkPen("#e5b65c", style=pg.QtCore.Qt.PenStyle.DashLine)))
+        self.amp_plot.addItem(pg.InfiniteLine(result["threshold"], angle=0, pen=pg.mkPen("#e5b65c", style=Qt.PenStyle.DashLine)))
         self.phase_plot.plot(t, result["phase"][::stride], pen=pg.mkPen(120, 185, 225, 190, width=1))
         widths, periods = result["widths"], result["periods"]
         avg_width = f"{np.mean(widths)*1e6:.3f} мкс" if len(widths) else "не определена"
