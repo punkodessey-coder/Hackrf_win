@@ -208,6 +208,19 @@ class BufferAnalysisWindow(QMainWindow):
         self._emit_stopped()
 
     def _emit_buffer(self, index, elapsed, iq):
+        # Digitally isolate only the selected RF span before deriving amplitude,
+        # pulse timing, instantaneous frequency and intra-pulse phase.
+        n = len(iq)
+        if n:
+            offsets = np.fft.fftfreq(n, d=1.0/self.sample_rate)
+            half_bw = (self.high_mhz - self.low_mhz) * 0.5e6
+            transition = max(self.sample_rate * 0.005, 1.0)
+            absf = np.abs(offsets)
+            mask = np.ones(n, dtype=np.float32)
+            mask[absf > half_bw + transition] = 0.0
+            edge = (absf > half_bw - transition) & (absf <= half_bw + transition)
+            mask[edge] = 0.5 * (1.0 + np.cos(np.pi * (absf[edge] - (half_bw-transition)) / (2*transition)))
+            iq = np.fft.ifft(np.fft.fft(iq) * mask).astype(np.complex64)
         name = f"buffer_{index:07d}.npy"
         path = self.session_dir / name
         np.save(path, iq, allow_pickle=False)
