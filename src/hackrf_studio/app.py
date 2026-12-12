@@ -5,6 +5,7 @@ import threading
 import tempfile
 import os
 import wave
+import json
 from pathlib import Path
 
 import numpy as np
@@ -201,7 +202,7 @@ class Main(QMainWindow):
         self.info.setWordWrap(True)
         top.addWidget(self.info, 1)
         tx = QPushButton("Open transmitter window")
-        tx.clicked.connect(self.tx.show)
+        tx.clicked.connect(self.open_transmitter)
         top.addWidget(tx)
         v.addLayout(top)
 
@@ -248,12 +249,12 @@ class Main(QMainWindow):
         self.plot.setLabel("bottom", "Частота", units="МГц")
         self.plot.setLabel("left", "Уровень относительно шума", units="дБ")
         self.curve = self.plot.plot(
-            [], [], pen=pg.mkPen("#9af3df", width=1.8),
+            [], [], pen=pg.mkPen(190, 195, 202, 150, width=1.35),
             antialias=True, connect="finite"
         )
         self.zero_curve = self.plot.plot([], [], pen=None)
         self.fill = pg.FillBetweenItem(
-            self.curve, self.zero_curve, brush=pg.mkBrush(72, 205, 184, 42)
+            self.curve, self.zero_curve, brush=pg.mkBrush(185, 190, 198, 24)
         )
         self.plot.addItem(self.fill)
         self.plot.setDownsampling(auto=True, mode="peak")
@@ -299,7 +300,7 @@ class Main(QMainWindow):
         self.test_timer.setInterval(150)
         self.test_timer.timeout.connect(self.generate_test_spectrum)
         self.accumulation_timer = QTimer(self)
-        self.accumulation_timer.setInterval(150)
+        self.accumulation_timer.setInterval(100)
         self.accumulation_timer.timeout.connect(self.refresh_accumulated)
         self.check_device()
 
