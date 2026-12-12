@@ -10,6 +10,7 @@ Windows 11 desktop application for HackRF One with Mayhem firmware in standard U
 - Select a recording band live by holding **Shift** and dragging with the left mouse button; starting a new Shift-drag clears the previous selection. The accumulation window is configurable.
 - A built-in test source simulates a live spectrum with pulsed signals near 1900, 2400 and 5800 MHz and a continuous carrier near 3500 MHz. It does not use or transmit RF hardware.
 - Record the selected band to interleaved signed 8-bit IQ BIN/PCM or stereo I/Q WAV.
+- Analyze a selected band as a continuous stream of fixed-duration IQ buffers (default 10 ms): each buffer appears in a selectable table and opens five time-domain plots for amplitude, pulse duration, pulse repetition interval, instantaneous in-band frequency, and intra-pulse phase. Each plot supports point or stem rendering and independent zoom; sessions can be saved and reopened.
 - Separate transmitter window with frequency, sample rate, TX gain and explicit safety confirmation.
 - Windows x64 installer built by GitHub Actions manually or on a v* tag (not on every commit).
 
