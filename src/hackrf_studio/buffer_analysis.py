@@ -219,8 +219,8 @@ class BufferAnalysisWindow(QMainWindow):
         q = raw_iq[1::2].astype(np.float32)
         amp2 = i*i + q*q
         record = {"index": index, "elapsed": elapsed, "duration": len(raw_iq)/2/self.sample_rate,
-                  "rms": float(np.sqrt(np.mean(amp2))) if len(amp2) else 0.0,
-                  "peak": float(np.sqrt(np.max(amp2))) if len(amp2) else 0.0,
+                  "rms": float(np.sqrt(np.mean(amp2))/128.0) if len(amp2) else 0.0,
+                  "peak": float(np.sqrt(np.max(amp2))/128.0) if len(amp2) else 0.0,
                   "pulse_count": "—", "pri": None, "file": name}
         self.buffers.append(record)
         self.buffer_arrived.emit(record)
