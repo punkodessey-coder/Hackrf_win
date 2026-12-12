@@ -200,7 +200,7 @@ class TxWindow(QMainWindow):
                 self.rate.setValue(float(sample_rate)/1e6)
             elif not meta_rate:
                 # The sample clock cannot be inferred from raw IQ bytes.
-                pass)
+                pass
             if center_hz:
                 self.freq.setValue(float(center_hz)/1e6)
                 center_note = f"Центральная RF-частота из метаданных: {float(center_hz)/1e6:.6f} МГц."
