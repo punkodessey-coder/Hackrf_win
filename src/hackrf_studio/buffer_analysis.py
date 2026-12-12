@@ -16,7 +16,7 @@ from PySide6.QtWidgets import (
 from . import hackrf
 
 
-def _metrics(iq, sample_rate, threshold_dbfs=-42.0):
+def _metrics(iq, sample_rate, threshold_dbfs=-24.0):
     z = np.asarray(iq, dtype=np.complex64)
     amp = np.abs(z)
     smooth = max(1, min(256, int(sample_rate * 0.5e-6)))
@@ -49,7 +49,7 @@ class BufferAnalysisWindow(QMainWindow):
         self.test_timer.setInterval(100)
         self.test_timer.timeout.connect(self._generate_test_iq)
         self.test_counter = 0
-        self.threshold_dbfs = -42.0
+        self.threshold_dbfs = -24.0
         self.low_mhz = float(low_mhz)
         self.high_mhz = float(high_mhz)
         self.center_hz = (self.low_mhz + self.high_mhz) * 0.5e6
