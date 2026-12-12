@@ -661,6 +661,8 @@ class Main(QMainWindow):
 
     def update_band_selection(self, low, high, finished=False):
         low, high = max(self.lo.value(), low), min(self.hi.value(), high)
+        if high - low > 16.0:
+            high = low + 16.0
         if high <= low:
             self.region.hide()
             self.record_button.setEnabled(False)
@@ -669,7 +671,7 @@ class Main(QMainWindow):
         self.region.setRegion((low, high))
         self.region.show()
         self.record_button.setEnabled(finished)
-        self.analyze_band_button.setEnabled(finished and self.source.currentData() == "hackrf")
+        self.analyze_band_button.setEnabled(finished)
         self.clear_selection_button.setEnabled(True)
         self.selection.setText(
             f"Выделение: {low:.6f}–{high:.6f} МГц "
@@ -692,17 +694,17 @@ class Main(QMainWindow):
         if not self.region.isVisible():
             QMessageBox.information(self, "Полоса не выбрана", "Сначала выделите полосу на спектре.")
             return
-        if self.source.currentData() != "hackrf":
-            QMessageBox.information(self, "Тестовый источник", "Для анализа фазы и импульсов нужны реальные IQ-отсчёты. Тестовый источник формирует только изображение спектра.")
-            return
         low, high = self.region.getRegion()
         width = high - low
         if width <= 0 or width > 16.0:
             QMessageBox.warning(self, "Полоса", "Для анализа полоса должна быть не шире 16 МГц (практический предел HackRF).")
             return
-        window = BufferAnalysisWindow(low, high, self)
+        test_mode = self.source.currentData() != "hackrf"
+        window = BufferAnalysisWindow(low, high, self, test_mode=test_mode)
         window.center.setValue((low + high) / 2)
-        window.rate.setValue(float(np.clip(width * 1.25, 2.0, 20.0)))
+        supported = (2, 4, 8, 10, 12, 16, 20)
+        suggested_rate = next((r for r in supported if width <= min(16.0, r*0.8)), 20)
+        window.rate.setValue(suggested_rate)
         window.buffer.setValue(10.0)
         window.show()
         window.raise_()
