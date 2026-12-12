@@ -108,3 +108,13 @@ def transmit(center_hz, rate, path, gain):
         stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
         creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)
     )
+
+
+def record_stream(center_hz, rate, path, lna, vga):
+    """Start an unbounded HackRF IQ capture; caller terminates the process."""
+    return subprocess.Popen(
+        [tool("hackrf_transfer"), "-r", str(path), "-f", str(center_hz), "-s", str(rate),
+         "-l", str(lna), "-g", str(vga)],
+        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    )
