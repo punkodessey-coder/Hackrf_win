@@ -33,7 +33,6 @@ class RadarWindow(QMainWindow):
         self._tmpdir = Path(tempfile.mkdtemp(prefix="hackrf_radar_"))
         self.result_ready.connect(self._show_result)
         self.error_ready.connect(self._show_error)
-        self.status_ready.connect(self.status.setText) if hasattr(self, "status") else None
 
         root = QWidget()
         self.setCentralWidget(root)
@@ -116,6 +115,7 @@ class RadarWindow(QMainWindow):
         self.status = QLabel("Готово. Выберите симулятор или экспериментальный режим HackRF.")
         self.status.setWordWrap(True)
         layout.addWidget(self.status)
+        self.status_ready.connect(self.status.setText)
 
         self.plot = pg.PlotWidget()
         self.plot.setBackground("#18232d")
@@ -174,6 +174,7 @@ class RadarWindow(QMainWindow):
             "pulse_samples": pulse_samples, "rx_samples": rx_samples,
             "rx_seconds": self.rx_ms.value() / 1000.0, "gain": self.gain.value(),
             "lna": self.lna.value(), "vga": self.vga.value(),
+            "deadtime_us": self.deadtime.value(), "pulse_us": self.pulse_us.value(),
         }
         self._worker = threading.Thread(target=self._radio_capture, args=(args,), daemon=True)
         self._worker.start()
@@ -218,7 +219,7 @@ class RadarWindow(QMainWindow):
             zrx = (raw[0::2].astype(np.float32) + 1j * raw[1::2].astype(np.float32)) / 128.0
             self.result_ready.emit({
                 "kind": "radio", "iq": zrx.astype(np.complex64), "rate": args["rate"],
-                "deadtime_us": self.deadtime.value(), "pulse_us": self.pulse_us.value(),
+                "deadtime_us": args["deadtime_us"], "pulse_us": args["pulse_us"],
             })
         except Exception as exc:
             self.error_ready.emit(str(exc))
@@ -261,7 +262,8 @@ class RadarWindow(QMainWindow):
         else:
             env = amp
         noise_floor = float(np.percentile(env, 20))
-        threshold = noise_floor + max((float(np.percentile(env, 99.8)) - noise_floor) * .35, 1e-7)
+        peak_level = float(np.max(env)) if len(env) else 0.0
+        threshold = noise_floor + max((peak_level - noise_floor) * .35, 1e-7)
         active = env > threshold
         edges = np.diff(np.r_[False, active, False].astype(np.int8))
         starts = np.flatnonzero(edges == 1)
@@ -299,10 +301,6 @@ class RadarWindow(QMainWindow):
                 f"Оценка дальности от начала RX: {range_label}   |   задержка: {delay_label}"
             )
         self.plot.enableAutoRange()
-
-    def _show_result(self, data):
-        if data["kind"] == "radio":
-            self._render(data["iq"], data["rate"], 0, data["deadtime_us"] * 1e-6, "radio")
 
     def _show_error(self, message):
         self._busy = False
