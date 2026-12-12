@@ -25,7 +25,11 @@ def _metrics(iq, sample_rate):
     floor = float(np.percentile(env, 20))
     peak = float(np.percentile(env, 99.5))
     threshold = floor + max((peak - floor) * 0.30, 1e-8)
+    contrast = (peak - floor) / max(peak, 1e-8)
     active = env > threshold
+    # A nearly constant envelope is treated as CW/non-pulsed, not as one giant pulse.
+    if contrast < 0.08:
+        active[:] = False
     edges = np.diff(np.r_[False, active, False].astype(np.int8))
     starts = np.flatnonzero(edges == 1)
     ends = np.flatnonzero(edges == -1)
