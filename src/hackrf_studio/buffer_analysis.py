@@ -1,0 +1,372 @@
+import json
+import shutil
+import tempfile
+import threading
+import time
+from pathlib import Path
+
+import numpy as np
+import pyqtgraph as pg
+from PySide6.QtCore import Qt, Signal, QObject
+from PySide6.QtWidgets import (
+    QMainWindow, QWidget, QVBoxLayout, QHBoxLayout, QLabel, QPushButton,
+    QTableWidget, QTableWidgetItem, QFileDialog, QMessageBox, QDoubleSpinBox,
+    QSpinBox, QFormLayout, QGroupBox
+)
+from . import hackrf
+
+
+def _metrics(iq, sample_rate):
+    z = np.asarray(iq, dtype=np.complex64)
+    amp = np.abs(z)
+    # A short moving average makes pulse edges less sensitive to carrier ripple.
+    smooth = max(1, min(256, int(sample_rate * 0.5e-6)))
+    env = np.convolve(amp, np.ones(smooth, dtype=np.float32) / smooth, mode="same") if smooth > 1 else amp
+    floor = float(np.percentile(env, 20))
+    peak = float(np.percentile(env, 99.5))
+    threshold = floor + max((peak - floor) * 0.30, 1e-8)
+    active = env > threshold
+    edges = np.diff(np.r_[False, active, False].astype(np.int8))
+    starts = np.flatnonzero(edges == 1)
+    ends = np.flatnonzero(edges == -1)
+    widths = (ends - starts) / sample_rate
+    centers = (starts + ends) * 0.5 / sample_rate
+    periods = np.diff(centers)
+    return {
+        "env": env, "starts": starts, "ends": ends, "widths": widths,
+        "centers": centers, "periods": periods, "threshold": threshold,
+        "rms": float(np.sqrt(np.mean(amp * amp))),
+        "peak": float(np.max(amp)), "floor": floor,
+    }
+
+
+class BufferAnalysisWindow(QMainWindow):
+    """Continuous IQ capture split into fixed-duration buffers and a five-plot inspector."""
+    def __init__(self, low_mhz, high_mhz, parent=None):
+        super().__init__(parent)
+        self.low_mhz = float(low_mhz)
+        self.high_mhz = float(high_mhz)
+        self.center_hz = (self.low_mhz + self.high_mhz) * 0.5e6
+        self.sample_rate = 20_000_000.0
+        self.buffer_ms = 10.0
+        self.lna, self.vga = 16, 16
+        self.proc = None
+        self.capture_thread = None
+        self.stop_event = threading.Event()
+        self.session_dir = Path(tempfile.mkdtemp(prefix="hackrf_buffers_"))
+        self.buffers = []
+        self.selected_iq = None
+        self.selected_metrics = None
+        self.setWindowTitle("HackRF — потоковый анализ буферов IQ")
+        self.resize(1450, 1000)
+        root = QWidget()
+        self.setCentralWidget(root)
+        layout = QVBoxLayout(root)
+
+        settings = QGroupBox("Параметры захвата")
+        form = QHBoxLayout(settings)
+        self.center = QDoubleSpinBox(); self.center.setRange(1, 6000); self.center.setDecimals(6)
+        self.center.setSuffix(" МГц"); self.center.setValue(self.center_hz / 1e6)
+        self.rate = QDoubleSpinBox(); self.rate.setRange(2, 20); self.rate.setDecimals(3)
+        self.rate.setSingleStep(.1); self.rate.setSuffix(" МГц"); self.rate.setValue(20.0)
+        self.buffer = QDoubleSpinBox(); self.buffer.setRange(.1, 1000); self.buffer.setDecimals(2)
+        self.buffer.setSuffix(" мс"); self.buffer.setValue(10.0)
+        self.start_button = QPushButton("Начать потоковый захват")
+        self.start_button.clicked.connect(self.start_capture)
+        self.stop_button = QPushButton("Остановить")
+        self.stop_button.setEnabled(False); self.stop_button.clicked.connect(self.stop_capture)
+        for label, widget in (("Центр", self.center), ("Sample rate", self.rate), ("Буфер", self.buffer)):
+            form.addWidget(QLabel(label)); form.addWidget(widget)
+        form.addWidget(self.start_button); form.addWidget(self.stop_button)
+        layout.addWidget(settings)
+        self.status = QLabel("Выделенный диапазон: %.6f–%.6f МГц. Буферы будут добавляться в таблицу по мере поступления." % (self.low_mhz, self.high_mhz))
+        layout.addWidget(self.status)
+
+        self.table = QTableWidget(0, 7)
+        self.table.setHorizontalHeaderLabels(["№", "Время от старта, с", "Длительность, мс", "RMS", "Пик", "Импульсов", "Средний PRI, мс"])
+        self.table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
+        self.table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
+        self.table.setSortingEnabled(False)
+        self.table.itemSelectionChanged.connect(self.load_selected_buffer)
+        self.table.horizontalHeader().setStretchLastSection(True)
+        layout.addWidget(self.table, 1)
+
+        self.plots = []
+        self.plot_items = []
+        self.plot_modes = []
+        self.plot_labels = []
+        self.plot_specs = [
+            ("Амплитуда огибающей", "Амплитуда IQ", "Время внутри буфера", "amp"),
+            ("Длительность импульса", "Длительность, мкс", "Время начала импульса", "width"),
+            ("Период повторения импульсов", "PRI, мкс", "Время", "pri"),
+            ("Мгновенная частота в полосе", "Частота, МГц", "Время внутри буфера", "freq"),
+            ("Внутриимпульсная фаза", "Фаза, рад", "Время внутри импульса", "phase"),
+        ]
+        for title, ylab, xlab, key in self.plot_specs:
+            group = QGroupBox(title)
+            gl = QVBoxLayout(group)
+            bar = QHBoxLayout()
+            desc = QLabel(title)
+            mode = QPushButton("Палки")
+            mode.setCheckable(True)
+            mode.setChecked(False)
+            mode.clicked.connect(lambda checked, k=key: self.set_plot_mode(k, checked))
+            bar.addWidget(desc); bar.addStretch(1); bar.addWidget(QLabel("Вид:")); bar.addWidget(mode)
+            gl.addLayout(bar)
+            plot = pg.PlotWidget()
+            plot.setBackground("#18232d"); plot.showGrid(x=True, y=True, alpha=.25)
+            plot.setLabel("bottom", xlab); plot.setLabel("left", ylab)
+            plot.getAxis("bottom").enableAutoSIPrefix(False)
+            plot.getAxis("left").enableAutoSIPrefix(False)
+            gl.addWidget(plot)
+            layout.addWidget(group, 2 if key == "amp" else 1)
+            self.plots.append(plot); self.plot_modes.append(mode); self.plot_labels.append(key)
+            item = pg.PlotDataItem()
+            plot.addItem(item); self.plot_items.append(item)
+            if key == "amp":
+                plot.scene().sigMouseClicked.connect(self.select_pulse_from_plot)
+
+        actions = QHBoxLayout()
+        save = QPushButton("Сохранить сессию…"); save.clicked.connect(self.save_session)
+        open_btn = QPushButton("Открыть сессию…"); open_btn.clicked.connect(self.open_session)
+        actions.addWidget(save); actions.addWidget(open_btn); actions.addStretch(1)
+        layout.addLayout(actions)
+
+    def start_capture(self):
+        if self.proc and self.proc.poll() is None:
+            return
+        rate = int(round(self.rate.value() * 1e6))
+        width = self.high_mhz - self.low_mhz
+        if width <= 0 or width > rate / 1e6 * .8:
+            QMessageBox.warning(self, "Полоса", "Выбранная полоса не помещается с запасом в заданную частоту дискретизации. Увеличьте sample rate или сузьте полосу.")
+            return
+        self.center_hz = self.center.value() * 1e6
+        self.sample_rate = float(rate)
+        self.buffer_ms = self.buffer.value()
+        samples = int(round(rate * self.buffer_ms / 1000.0))
+        if samples < 32:
+            return
+        raw_path = self.session_dir / "stream.iq"
+        raw_path.unlink(missing_ok=True)
+        try:
+            self.proc = hackrf.record_stream(int(round(self.center_hz)), rate, raw_path, 16, 16)
+        except Exception as exc:
+            QMessageBox.critical(self, "HackRF", str(exc)); return
+        self.stop_event.clear()
+        self.start_button.setEnabled(False); self.stop_button.setEnabled(True)
+        self.status.setText(f"Захват: {self.center_hz/1e6:.6f} МГц, {rate/1e6:.3f} МГц, {self.buffer_ms:g} мс на буфер.")
+        self.capture_thread = threading.Thread(target=self._read_stream, args=(raw_path, samples), daemon=True)
+        self.capture_thread.start()
+
+    def _read_stream(self, raw_path, samples_per_buffer):
+        bytes_per_buffer = samples_per_buffer * 2  # interleaved signed int8 I,Q
+        offset = 0
+        index = len(self.buffers)
+        started = time.monotonic()
+        while not self.stop_event.is_set():
+            try:
+                size = raw_path.stat().st_size if raw_path.exists() else 0
+                if size - offset >= bytes_per_buffer:
+                    with raw_path.open("rb") as stream:
+                        stream.seek(offset)
+                        chunk = stream.read(bytes_per_buffer)
+                    if len(chunk) == bytes_per_buffer:
+                        offset += bytes_per_buffer
+                        raw = np.frombuffer(chunk, dtype=np.int8).astype(np.float32)
+                        iq = ((raw[0::2] + 1j * raw[1::2]) / 128.0).astype(np.complex64)
+                        index += 1
+                        self._emit_buffer(index, (index - 1) * self.buffer_ms / 1000.0, iq)
+                        continue
+                if self.proc and self.proc.poll() is not None:
+                    break
+                time.sleep(.003)
+            except Exception as exc:
+                self._emit_error(str(exc)); break
+        # Drain complete trailing blocks after stopping.
+        try:
+            size = raw_path.stat().st_size if raw_path.exists() else 0
+            while size - offset >= bytes_per_buffer:
+                with raw_path.open("rb") as stream:
+                    stream.seek(offset); chunk = stream.read(bytes_per_buffer)
+                if len(chunk) != bytes_per_buffer: break
+                offset += bytes_per_buffer
+                raw = np.frombuffer(chunk, dtype=np.int8).astype(np.float32)
+                iq = ((raw[0::2] + 1j * raw[1::2]) / 128.0).astype(np.complex64)
+                index += 1
+                self._emit_buffer(index, (index - 1) * self.buffer_ms / 1000.0, iq)
+                size = raw_path.stat().st_size
+        except Exception:
+            pass
+        self._emit_stopped()
+
+    def _emit_buffer(self, index, elapsed, iq):
+        name = f"buffer_{index:07d}.npy"
+        path = self.session_dir / name
+        np.save(path, iq, allow_pickle=False)
+        met = _metrics(iq, self.sample_rate)
+        record = {"index": index, "elapsed": elapsed, "duration": len(iq)/self.sample_rate,
+                  "rms": met["rms"], "peak": met["peak"], "pulse_count": len(met["widths"]),
+                  "pri": float(np.mean(met["periods"])) if len(met["periods"]) else None,
+                  "file": name}
+        self.buffers.append(record)
+        self.buffer_arrived.emit(record)
+
+    buffer_arrived = Signal(object)
+    capture_error = Signal(str)
+    capture_stopped = Signal()
+
+    def _emit_error(self, message):
+        self.capture_error.emit(message)
+
+    def _emit_stopped(self):
+        self.capture_stopped.emit()
+
+    def _add_table_row(self, record):
+        row = self.table.rowCount()
+        self.table.insertRow(row)
+        values = [record["index"], f'{record["elapsed"]:.6f}', f'{record["duration"]*1000:.3f}',
+                  f'{record["rms"]:.5g}', f'{record["peak"]:.5g}', record["pulse_count"],
+                  "—" if record["pri"] is None else f'{record["pri"]*1000:.4f}']
+        for col, value in enumerate(values):
+            self.table.setItem(row, col, QTableWidgetItem(str(value)))
+        self.table.scrollToBottom()
+        if row == 0:
+            self.table.selectRow(0)
+
+    def load_selected_buffer(self):
+        row = self.table.currentRow()
+        if row < 0 or row >= len(self.buffers):
+            return
+        rec = self.buffers[row]
+        try:
+            self.selected_iq = np.load(self.session_dir / rec["file"], allow_pickle=False)
+            self.selected_metrics = _metrics(self.selected_iq, self.sample_rate)
+            self.render_selected()
+        except Exception as exc:
+            self.status.setText("Ошибка загрузки буфера: " + str(exc))
+
+    def render_selected(self):
+        z = self.selected_iq
+        m = self.selected_metrics
+        n = len(z)
+        stride = max(1, n // 12000)
+        sample_t = np.arange(0, n, stride, dtype=np.float64) / self.sample_rate
+        amp_x, amp_y = sample_t, m["env"][::stride]
+        # Pulse duration points. If no pulses are detected, show the continuously
+        # accumulated duration from the start of this buffer at each decimated sample.
+        if len(m["widths"]):
+            width_x = m["starts"] / self.sample_rate
+            width_y = m["widths"] * 1e6
+        else:
+            width_x = sample_t
+            width_y = sample_t * 1e6
+        # PRI is defined only between pulse centers; no fabricated values for CW.
+        if len(m["periods"]):
+            pri_x = m["centers"][1:]
+            pri_y = m["periods"] * 1e6
+        else:
+            pri_x, pri_y = np.array([]), np.array([])
+        # Instantaneous baseband frequency from phase derivative, expressed as RF.
+        phase_step = np.angle(z[1:] * np.conj(z[:-1]))
+        freq = self.center_hz / 1e6 + phase_step * self.sample_rate / (2*np.pi*1e6)
+        freq_x = (np.arange(len(freq), dtype=np.float64) + .5) / self.sample_rate
+        fstride = max(1, len(freq)//12000)
+        freq_x, freq_y = freq_x[::fstride], freq[::fstride]
+        self._set_data("amp", amp_x, amp_y)
+        self._set_data("width", width_x, width_y)
+        self._set_data("pri", pri_x, pri_y)
+        self._set_data("freq", freq_x, freq_y)
+        self._select_phase_pulse(0)
+
+    def _set_data(self, key, x, y):
+        idx = self.plot_labels.index(key)
+        item = self.plot_items[idx]
+        if self.plot_modes[idx].isChecked():
+            if len(x):
+                base = float(np.nanmin(y))
+                xx = np.repeat(x, 3); yy = np.column_stack((np.full(len(y), base), y, np.full(len(y), np.nan))).ravel()
+                item.setData(xx, yy, pen=pg.mkPen(190,195,202,170,width=1), symbol=None, connect="finite")
+        else:
+            item.setData(x, y, pen=None, symbol="o", symbolSize=3,
+                         symbolBrush=pg.mkBrush(190,195,202,170), symbolPen=None)
+
+    def set_plot_mode(self, key, checked):
+        if self.selected_iq is not None:
+            self.render_selected()
+
+    def select_pulse_from_plot(self, event):
+        if self.selected_metrics is None or event.button() != Qt.MouseButton.LeftButton:
+            return
+        idx = self.plot_labels.index("amp")
+        t = self.plots[idx].plotItem.vb.mapSceneToView(event.scenePos()).x()
+        self._select_phase_pulse(t)
+
+    def _select_phase_pulse(self, t):
+        z = self.selected_iq
+        m = self.selected_metrics
+        if z is None: return
+        if len(m["starts"]):
+            pulse_idx = int(np.argmin(np.abs(m["centers"] - t)))
+            start, end = int(m["starts"][pulse_idx]), int(m["ends"][pulse_idx])
+        else:
+            center = int(np.clip(t * self.sample_rate, 0, len(z)-1))
+            half = max(16, int(self.sample_rate * .00025))
+            start, end = max(0, center-half), min(len(z), center+half)
+        if end <= start: return
+        pulse = z[start:end]
+        stride = max(1, len(pulse)//12000)
+        phase = np.unwrap(np.angle(pulse[::stride]))
+        x = np.arange(len(phase), dtype=np.float64) * stride / self.sample_rate * 1e6
+        self._set_data("phase", x, phase)
+
+    def save_session(self):
+        directory = QFileDialog.getExistingDirectory(self, "Выберите папку для сохранения сессии")
+        if not directory: return
+        target = Path(directory) / "HackRF_Buffer_Analysis"
+        try:
+            target.mkdir(parents=True, exist_ok=True)
+            for rec in self.buffers:
+                shutil.copy2(self.session_dir / rec["file"], target / rec["file"])
+            manifest = {"version": 1, "center_hz": self.center_hz, "sample_rate": self.sample_rate,
+                        "buffer_ms": self.buffer_ms, "low_mhz": self.low_mhz, "high_mhz": self.high_mhz,
+                        "buffers": self.buffers}
+            (target / "session.json").write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
+            QMessageBox.information(self, "Сохранение", f"Сохранено буферов: {len(self.buffers)}\n{target}")
+        except Exception as exc:
+            QMessageBox.critical(self, "Сохранение", str(exc))
+
+    def open_session(self):
+        path = QFileDialog.getOpenFileName(self, "Открыть сессию", "", "Сессия HackRF (session.json)")[0]
+        if not path: return
+        try:
+            manifest_path = Path(path)
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+            self.stop_capture()
+            self.session_dir = manifest_path.parent
+            self.center_hz = float(manifest["center_hz"])
+            self.sample_rate = float(manifest["sample_rate"])
+            self.buffer_ms = float(manifest["buffer_ms"])
+            self.buffers = list(manifest["buffers"])
+            self.center.setValue(self.center_hz/1e6); self.rate.setValue(self.sample_rate/1e6)
+            self.buffer.setValue(self.buffer_ms)
+            self.table.setRowCount(0)
+            for rec in self.buffers: self._add_table_row(rec)
+            if self.buffers: self.table.selectRow(0)
+            self.status.setText(f"Сессия загружена: {len(self.buffers)} буферов.")
+        except Exception as exc:
+            QMessageBox.critical(self, "Открытие сессии", str(exc))
+
+    def stop_capture(self):
+        self.stop_event.set()
+        if self.proc and self.proc.poll() is None:
+            self.proc.terminate()
+        self.stop_button.setEnabled(False)
+        self.start_button.setEnabled(True)
+
+    def _capture_stopped_ui(self):
+        self.stop_button.setEnabled(False); self.start_button.setEnabled(True)
+        self.status.setText(f"Захват остановлен. Буферов: {len(self.buffers)}")
+
+    def closeEvent(self, event):
+        self.stop_capture()
+        event.accept()
