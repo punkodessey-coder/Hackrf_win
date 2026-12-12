@@ -11,7 +11,7 @@ from PySide6.QtCore import Qt, Signal, QObject
 from PySide6.QtWidgets import (
     QMainWindow, QWidget, QVBoxLayout, QHBoxLayout, QLabel, QPushButton,
     QTableWidget, QTableWidgetItem, QFileDialog, QMessageBox, QDoubleSpinBox,
-    QSpinBox, QFormLayout, QGroupBox
+    QSpinBox, QFormLayout, QGroupBox, QScrollArea, QSizePolicy
 )
 from . import hackrf
 
@@ -66,9 +66,19 @@ class BufferAnalysisWindow(QMainWindow):
         self.selected_metrics = None
         self.setWindowTitle("HackRF — потоковый анализ буферов IQ")
         self.resize(1450, 1000)
+        # Put the complete inspector on one vertical page. Fixed minimum plot
+        # heights prevent Qt from squeezing five graphs into the initial viewport.
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        scroll.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+        self.setCentralWidget(scroll)
         root = QWidget()
-        self.setCentralWidget(root)
+        root.setMinimumWidth(900)
+        scroll.setWidget(root)
         layout = QVBoxLayout(root)
+        layout.setContentsMargins(12, 12, 18, 18)
+        layout.setSpacing(12)
 
         settings = QGroupBox("Параметры захвата")
         form = QHBoxLayout(settings)
@@ -96,7 +106,9 @@ class BufferAnalysisWindow(QMainWindow):
         self.table.setSortingEnabled(False)
         self.table.itemSelectionChanged.connect(self.load_selected_buffer)
         self.table.horizontalHeader().setStretchLastSection(True)
-        layout.addWidget(self.table, 1)
+        self.table.setMinimumHeight(190)
+        self.table.setMaximumHeight(260)
+        layout.addWidget(self.table, 0)
 
         self.plots = []
         self.plot_items = []
@@ -121,12 +133,16 @@ class BufferAnalysisWindow(QMainWindow):
             bar.addWidget(desc); bar.addStretch(1); bar.addWidget(QLabel("Вид:")); bar.addWidget(mode)
             gl.addLayout(bar)
             plot = pg.PlotWidget()
+            plot.setMinimumHeight(350 if key == "amp" else 320)
+            plot.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+            group.setMinimumHeight(405 if key == "amp" else 375)
+            group.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
             plot.setBackground("#18232d"); plot.showGrid(x=True, y=True, alpha=.25)
             plot.setLabel("bottom", xlab, units=("мкс" if key == "phase" else "с")); plot.setLabel("left", ylab)
             plot.getAxis("bottom").enableAutoSIPrefix(False)
             plot.getAxis("left").enableAutoSIPrefix(False)
             gl.addWidget(plot)
-            layout.addWidget(group, 2 if key == "amp" else 1)
+            layout.addWidget(group, 0)
             self.plots.append(plot); self.plot_modes.append(mode); self.plot_labels.append(key)
             item = pg.PlotDataItem()
             plot.addItem(item); self.plot_items.append(item)
@@ -138,6 +154,7 @@ class BufferAnalysisWindow(QMainWindow):
         open_btn = QPushButton("Открыть сессию…"); open_btn.clicked.connect(self.open_session)
         actions.addWidget(save); actions.addWidget(open_btn); actions.addStretch(1)
         layout.addLayout(actions)
+        layout.addStretch(1)
 
     def start_capture(self):
         if self.proc and self.proc.poll() is None:
