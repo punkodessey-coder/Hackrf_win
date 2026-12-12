@@ -373,14 +373,32 @@ class BufferAnalysisWindow(QMainWindow):
             pri_y = m["periods"] * 1e6
         else:
             pri_x, pri_y = np.array([]), np.array([])
-        # Instantaneous baseband frequency from phase derivative, expressed as RF.
-        phase_step = np.angle(z[1:] * np.conj(z[:-1]))
-        freq = self.center_hz / 1e6 + phase_step * self.sample_rate / (2*np.pi*1e6)
-        # Discard phase-difference outliers outside the selected instantaneous RF span.
-        freq[(freq < self.low_mhz) | (freq > self.high_mhz)] = np.nan
-        freq_x = (np.arange(len(freq), dtype=np.float64) + .5) / self.sample_rate
-        fstride = max(1, len(freq)//12000)
-        freq_x, freq_y = freq_x[::fstride], freq[::fstride]
+        # Robust instantaneous-frequency estimator.
+        # A single-sample phase derivative is extremely noisy at low SNR and
+        # produces the cloud of points seen on stepped-FM signals. Average the
+        # complex phase increments over short overlapping windows instead.
+        window = max(256, int(self.sample_rate * 100e-6))  # 100 us, << 10 ms dwell
+        window = min(window, max(256, len(z)//4))
+        hop = max(1, window//2)
+        freq_x_list, freq_list = [], []
+        for begin in range(0, max(1, len(z)-window+1), hop):
+            part = z[begin:begin+window]
+            if len(part) < 2:
+                continue
+            # Weighted circular mean of adjacent-sample phase increments.
+            cross = part[1:] * np.conj(part[:-1])
+            corr = np.sum(cross, dtype=np.complex128)
+            coherence = abs(corr) / (np.sum(np.abs(cross)) + 1e-20)
+            if coherence < 0.12 or abs(corr) < 1e-12:
+                estimate = np.nan
+            else:
+                estimate = self.center_hz/1e6 + np.angle(corr)*self.sample_rate/(2*np.pi*1e6)
+            freq_list.append(estimate)
+            freq_x_list.append((begin + (len(part)-1)*0.5)/self.sample_rate)
+        freq_x = np.asarray(freq_x_list, dtype=np.float64)
+        freq_y = np.asarray(freq_list, dtype=np.float64)
+        # Keep only values belonging to the selected RF passband.
+        freq_y[(freq_y < self.low_mhz) | (freq_y > self.high_mhz)] = np.nan
         self._set_data("amp", amp_x, amp_y)
         self.threshold_line.setValue(10.0 ** (self.threshold_dbfs/20.0))
         self._set_data("width", width_x, width_y)
