@@ -17,6 +17,7 @@ from . import hackrf
 from .formats import iq_to_wav, wav_to_iq
 from .signal_analysis import SignalAnalysisWindow
 from .buffer_analysis import BufferAnalysisWindow
+from .radar import RadarWindow
 
 
 class Bus(QObject):
@@ -283,6 +284,7 @@ class Main(QMainWindow):
         self.test_mode = False
         self.test_phase = 0.0
         self.tx = TxWindow(self.write_log)
+        self.radar_windows = []
 
         c = QWidget()
         self.setCentralWidget(c)
@@ -297,6 +299,9 @@ class Main(QMainWindow):
         tx = QPushButton("Open transmitter window")
         tx.clicked.connect(self.open_transmitter)
         top.addWidget(tx)
+        radar = QPushButton("Окно РЛС")
+        radar.clicked.connect(self.open_radar)
+        top.addWidget(radar)
         v.addLayout(top)
 
         spectrum_box = QGroupBox("Спектр — выбранный диапазон")
@@ -405,6 +410,13 @@ class Main(QMainWindow):
 
     def write_log(self, s):
         self.log.appendPlainText(time.strftime("%H:%M:%S ") + s)
+
+    def open_radar(self):
+        window = RadarWindow(self)
+        self.radar_windows.append(window)
+        window.show()
+        window.raise_()
+        window.activateWindow()
 
     def open_transmitter(self):
         if self.region.isVisible():
